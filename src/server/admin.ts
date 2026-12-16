@@ -5,5 +5,10 @@ export const adminList = ({ data }: { data: { kind: string; q?: string } }) => o
 export const adminAction = ({
   data,
 }: {
-  data: { action: string; id?: number | string; payload?: Record<string, unknown> }
+  data: {
+    action: string
+    id?: number | string
+    userId?: string
+    payload?: Record<string, unknown>
+  }
 }) => ops.adminAction(data)

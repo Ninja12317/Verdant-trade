@@ -184,3 +184,54 @@ describe('Verdant AI per-user memory and reasoning', () => {
     expect(inferReasoningMode('What is my verification status?')).toBe('quick')
   })
 })
+
+import { DEFAULT_SETTINGS } from './catalog'
+import { MIN_INR_WITHDRAWAL_FLOOR, normalizeMinInrWithdrawal } from './firestore-core'
+import { convertCurrencyValue, formatDisplayMoney } from './currency'
+
+describe('minimum INR withdrawal and 2nd deposit boost rules', () => {
+  it('enforces a ₹1,000 minimum INR withdrawal floor even if lower values are supplied', () => {
+    expect(MIN_INR_WITHDRAWAL_FLOOR).toBe(1000)
+    expect(Number(DEFAULT_SETTINGS.inr_withdraw_min)).toBeGreaterThanOrEqual(1000)
+    expect(normalizeMinInrWithdrawal(undefined)).toBe(1000)
+    expect(normalizeMinInrWithdrawal(100)).toBe(1000)
+    expect(normalizeMinInrWithdrawal('999')).toBe(1000)
+    expect(normalizeMinInrWithdrawal(1500)).toBe(1500)
+  })
+
+  it('provides strictly higher bonus and profit boost value on the 2nd deposit than the 1st', () => {
+    const firstPct = Number(DEFAULT_SETTINGS.inr_first_deposit_bonus_pct)
+    const firstMax = Number(DEFAULT_SETTINGS.inr_first_deposit_bonus_max)
+    const firstGift = Number(DEFAULT_SETTINGS.inr_welcome_gift)
+    const secondPct = Number(DEFAULT_SETTINGS.inr_second_deposit_bonus_pct)
+    const secondMax = Number(DEFAULT_SETTINGS.inr_second_deposit_bonus_max)
+    const secondGift = Number(DEFAULT_SETTINGS.inr_second_deposit_gift)
+    const profitBoost = Number(DEFAULT_SETTINGS.second_deposit_profit_boost_pct)
+
+    expect(secondPct).toBeGreaterThan(firstPct)
+    expect(secondMax).toBeGreaterThan(firstMax)
+    expect(secondGift).toBeGreaterThan(firstGift)
+    expect(profitBoost).toBeGreaterThan(0)
+
+    const depositAmt = 2000
+    const firstBonusTotal = Math.min(firstMax, +((depositAmt * firstPct) / 100).toFixed(2)) + firstGift
+    const secondBonusTotal = Math.min(secondMax, +((depositAmt * secondPct) / 100).toFixed(2)) + secondGift
+    expect(secondBonusTotal).toBeGreaterThan(firstBonusTotal)
+  })
+})
+
+describe('display currency conversion and INR formatting', () => {
+  it('converts losslessly to INR and converts accurately across INR, USDT, USD, EUR, and GBP', () => {
+    expect(convertCurrencyValue(125000, 'INR', 'INR', 85)).toBe(125000)
+    expect(convertCurrencyValue(100, 'USDT', 'INR', 85)).toBe(8500)
+    expect(convertCurrencyValue(8500, 'INR', 'USDT', 85)).toBe(100)
+    expect(convertCurrencyValue(100, 'USDT', 'USD', 85)).toBe(100)
+    expect(convertCurrencyValue(100, 'USDT', 'EUR', 85)).toBeCloseTo(92, 6)
+    expect(convertCurrencyValue(100, 'USDT', 'GBP', 85)).toBeCloseTo(79, 6)
+
+    expect(formatDisplayMoney(125000, 'INR')).toBe('₹1,25,000.00')
+    expect(formatDisplayMoney(100, 'USDT')).toBe('100.00 USDT')
+    expect(formatDisplayMoney(100, 'USD')).toBe('$100.00')
+    expect(formatDisplayMoney(-25, 'INR', { signed: true })).toBe('−₹25.00')
+  })
+})

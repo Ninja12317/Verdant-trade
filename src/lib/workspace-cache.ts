@@ -42,6 +42,13 @@ export type LiveWorkspaceCollections = {
   orders?: any[]
   trades?: any[]
   bots?: any[]
+  inrDeposits?: any[]
+  inrWithdrawals?: any[]
+  deposits?: any[]
+  withdrawals?: any[]
+  transactions?: any[]
+  rewards?: any[]
+  notifications?: any[]
 }
 
 let liveCollections: LiveWorkspaceCollections = {}
@@ -88,6 +95,20 @@ export function setLiveCollectionSlice<K extends keyof LiveWorkspaceCollections>
     }
   }
   if (key === 'bots') tabCache.delete('bots')
+  if (key === 'inrDeposits' || key === 'inrWithdrawals') tabCache.delete('inrInfo')
+  if (key === 'deposits') tabCache.delete('depositInfo')
+  if (key === 'withdrawals') tabCache.delete('withdrawInfo')
+  if (key === 'transactions') {
+    tabCache.delete('portfolio')
+    for (const k of [...tabCache.keys()]) {
+      if (k.startsWith('history:') || k.startsWith('tx:')) tabCache.delete(k)
+    }
+  }
+  if (key === 'rewards') {
+    tabCache.delete('rewards')
+    tabCache.delete('portfolio')
+  }
+  if (key === 'notifications') tabCache.delete('notifications')
 }
 
 export function getLiveCollections(uid: string): LiveWorkspaceCollections {
@@ -351,6 +372,10 @@ export async function readCachedSettings(fetcher: () => Promise<Record<string, u
     })
   settingsInFlight = p
   return p
+}
+
+export function setCachedSettingsSnapshot(val: Record<string, unknown>) {
+  settingsEntry = { value: val, fetchedAt: Date.now() }
 }
 
 export function invalidateSettingsCache() {

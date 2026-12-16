@@ -28,6 +28,7 @@ import { logout } from '../server/auth'
 import { DemoTag } from './ui'
 import { useWorkspace } from '../lib/workspace-store'
 import { useTheme } from '../lib/theme'
+import { CurrencySwitcher } from '../lib/currency'
 
 export type Me = {
   id: string
@@ -275,6 +276,7 @@ export function AppShell({
           </div>
           <div className="flex shrink-0 items-center gap-1 sm:gap-2">
             {actions}
+            <CurrencySwitcher compact />
             <ThemeToggle />
             {!me.emailVerified && (
               <Link to="/profile" className="pill hidden bg-gold-900 text-gold-300 sm:inline-flex">

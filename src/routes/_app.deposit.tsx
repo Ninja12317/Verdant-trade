@@ -4,6 +4,7 @@ import { Clock, ArrowRight } from 'lucide-react'
 import { z } from 'zod'
 import { getDepositInfo, getInrInfo, createInrDeposit, submitInrReference, cancelInrDeposit } from '../server/wallet'
 import { useTheme } from '../lib/theme'
+import { useWorkspace } from '../lib/workspace-store'
 import { useVerdantPageContext } from '../components/VerdantAI'
 import { Card, Field, fmt, fmtInr, Status, fmtDate, short, useAction, Copy, Empty, RiskNote, Tabs, DemoTag, cx } from '../components/ui'
 
@@ -26,17 +27,20 @@ const COMING_SOON_NETWORKS = [
 function DepositPage() {
   const data = Route.useLoaderData()
   const router = useRouter()
+  const ws = useWorkspace()
   const go = (rail: 'usdt' | 'inr') => router.navigate({ to: '/deposit', search: { rail } })
+  const liveInrDeposits = data.rail === 'inr' && ws.ready && (ws.inrDeposits.length > 0 || ws.userDoc) ? ws.inrDeposits : data.rail === 'inr' ? data.inr.deposits : []
+  const liveCryptoDeposits = data.rail === 'usdt' && ws.ready && (ws.deposits.length > 0 || ws.userDoc) ? ws.deposits : data.rail === 'usdt' ? data.usdt.history : []
 
   useVerdantPageContext({
     depositContext: {
       rail: data.rail,
-      firstDepositDone: data.rail === 'inr' ? data.inr.firstDepositDone : undefined,
+      firstDepositDone: data.rail === 'inr' ? (ws.ready ? ws.confirmedDepositsCount > 0 : data.inr.firstDepositDone) : undefined,
       inrEnabled: data.rail === 'inr' ? data.inr.enabled : undefined,
       pendingCount:
         data.rail === 'inr'
-          ? data.inr.deposits.filter((x) => x.status === 'pending').length
-          : data.usdt.history.filter((x) => x.status === 'pending').length,
+          ? liveInrDeposits.filter((x) => x.status === 'pending').length
+          : liveCryptoDeposits.filter((x) => x.status === 'pending').length,
     },
   })
 
@@ -150,19 +154,37 @@ function UsdtDepositComingSoon({ d }: { d: UsdtInfo }) {
 
 const UPI_APPS = ['Google Pay', 'PhonePe', 'Paytm', 'BHIM', 'Amazon Pay']
 function InrDeposit({ d }: { d: InrInfo }) {
-  const router = useRouter()
   const { run, busy } = useAction()
   const { me } = Route.useRouteContext()
+  const ws = useWorkspace()
   const { isLight } = useTheme()
   const [method, setMethod] = useState<'upi' | 'bank'>('upi')
   const [amount, setAmount] = useState('500')
   const [ref, setRef] = useState('')
   const [payer, setPayer] = useState(me.name)
   const [qr, setQr] = useState('')
-  const cur = d.deposits.find((x) => x.status === 'pending' && !x.reference)
+  const deposits = ws.ready && (ws.inrDeposits.length > 0 || ws.userDoc) ? ws.inrDeposits : d.deposits
+  const balanceInr = ws.userDoc ? ws.getBalance('INR', 'live') : d.balanceInr
+  const confirmedCount = ws.ready
+    ? ws.confirmedDepositsCount
+    : (d.confirmedDepositsCount ?? (d.firstDepositDone ? 1 : 0))
+  const isFirstDeposit = confirmedCount === 0
+  const isSecondDeposit = confirmedCount === 1
+  const pct = Number(ws.settings?.inr_first_deposit_bonus_pct ?? d.offer.pct)
+  const max = Number(ws.settings?.inr_first_deposit_bonus_max ?? d.offer.max)
+  const giftAmt = Number(ws.settings?.inr_welcome_gift ?? d.offer.gift)
+  const secondPct = Number(ws.settings?.inr_second_deposit_bonus_pct ?? d.offer.secondPct ?? 100)
+  const secondMax = Number(ws.settings?.inr_second_deposit_bonus_max ?? d.offer.secondMax ?? 10000)
+  const secondGift = Number(ws.settings?.inr_second_deposit_gift ?? d.offer.secondGift ?? 250)
+  const profitBoostPct = Number(ws.settings?.second_deposit_profit_boost_pct ?? d.offer.profitBoostPct ?? 15)
+  const cur = deposits.find((x) => x.status === 'pending' && !x.reference)
   const amt = +amount || 0
-  const bonus = d.firstDepositDone ? 0 : Math.min(d.offer.max, (amt * d.offer.pct) / 100)
-  const gift = d.firstDepositDone ? 0 : d.offer.gift
+  const activeBonus = isFirstDeposit
+    ? Math.min(max, (amt * pct) / 100)
+    : isSecondDeposit
+      ? Math.min(secondMax, (amt * secondPct) / 100)
+      : 0
+  const activeGift = isFirstDeposit ? giftAmt : isSecondDeposit ? secondGift : 0
   const upiLink = cur
     ? `upi://pay?pa=${encodeURIComponent(d.upiId)}&pn=${encodeURIComponent(d.payeeName)}&am=${cur.amountInr.toFixed(2)}&cu=INR&tn=${encodeURIComponent(`VX-${cur.id}`)}`
     : ''
@@ -180,8 +202,7 @@ function InrDeposit({ d }: { d: InrInfo }) {
   }, [cur?.id, cur?.method, upiLink, isLight])
 
   const create = async () => {
-    const r = await run(() => createInrDeposit({ data: { method, amountInr: amt } }))
-    if (r) router.invalidate()
+    await run(() => createInrDeposit({ data: { method, amountInr: amt } }))
   }
   const submit = async () => {
     if (!cur) return
@@ -191,13 +212,11 @@ function InrDeposit({ d }: { d: InrInfo }) {
     )
     if (r) {
       setRef('')
-      router.invalidate()
     }
   }
   const cancel = async () => {
     if (!cur) return
     await run(() => cancelInrDeposit({ data: { id: cur.id } }))
-    router.invalidate()
   }
 
   return (
@@ -205,20 +224,45 @@ function InrDeposit({ d }: { d: InrInfo }) {
       <div className="space-y-4 lg:col-span-3">
         {!d.enabled && <RiskNote>Rupee deposits are temporarily paused by the administrator.</RiskNote>}
         {!me.emailVerified && <RiskNote>Email verification is required before creating a deposit.</RiskNote>}
-        {!d.firstDepositDone && (
+        {isFirstDeposit && (
           <div className="rounded-xl border border-gold-500/30 bg-gold-900/40 p-4">
             <div className="eyebrow text-gold-400">Welcome offer · first rupee deposit</div>
             <div className="mt-2 flex flex-wrap gap-6 text-sm">
               <div>
-                <div className="num text-2xl text-gold-300">+{d.offer.pct}%</div>
-                <div className="text-xs text-ink-400">deposit bonus (up to {fmtInr(d.offer.max)})</div>
+                <div className="num text-2xl text-gold-300">+{pct}%</div>
+                <div className="text-xs text-ink-400">deposit bonus (up to {fmtInr(max)})</div>
               </div>
               <div>
-                <div className="num text-2xl text-gold-300">{fmtInr(d.offer.gift)}</div>
+                <div className="num text-2xl text-gold-300">{fmtInr(giftAmt)}</div>
                 <div className="text-xs text-ink-400">free welcome gift</div>
               </div>
             </div>
-            <p className="mt-3 text-xs leading-relaxed text-ink-400">{d.offer.text}</p>
+            <p className="mt-3 text-xs leading-relaxed text-ink-400">{d.offer.text} Next tier: your 2nd deposit unlocks a +{secondPct}% boost up to {fmtInr(secondMax)} + {profitBoostPct}% strategy profit boost.</p>
+          </div>
+        )}
+        {isSecondDeposit && (
+          <div className="rounded-xl border border-em-500/35 bg-em-900/35 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="eyebrow text-em-300">2nd Deposit Boost Unlocked</div>
+              <span className="pill bg-em-900 text-em-300">Elevated Profit Tier</span>
+            </div>
+            <div className="mt-2 flex flex-wrap gap-6 text-sm">
+              <div>
+                <div className="num text-2xl text-em-300">+{secondPct}%</div>
+                <div className="text-xs text-ink-400">boost bonus (up to {fmtInr(secondMax)})</div>
+              </div>
+              <div>
+                <div className="num text-2xl text-em-300">{fmtInr(secondGift)}</div>
+                <div className="text-xs text-ink-400">2nd-deposit loyalty gift</div>
+              </div>
+              {profitBoostPct > 0 && (
+                <div>
+                  <div className="num text-2xl text-gold-300">+{profitBoostPct}%</div>
+                  <div className="text-xs text-ink-400">automated strategy profit boost</div>
+                </div>
+              )}
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-ink-400">{d.offer.secondText}</p>
           </div>
         )}
         {!cur ? (
@@ -226,7 +270,7 @@ function InrDeposit({ d }: { d: InrInfo }) {
             title="New rupee deposit"
             right={
               <span className="text-xs text-ink-400">
-                INR balance <span className="num text-ink-100">{fmtInr(d.balanceInr, 2)}</span>
+                INR balance <span className="num text-ink-100">{fmtInr(balanceInr, 2)}</span>
               </span>
             }
           >
@@ -294,19 +338,25 @@ function InrDeposit({ d }: { d: InrInfo }) {
                 <span>Credited to INR balance after confirmation</span>
                 <span className="num text-ink-100">{fmtInr(amt, 2)}</span>
               </div>
-              {!d.firstDepositDone && amt > 0 && (
+              {(isFirstDeposit || isSecondDeposit) && amt > 0 && (
                 <>
-                  <div className="flex justify-between text-gold-300">
-                    <span>First-deposit bonus ({d.offer.pct}%)</span>
-                    <span className="num">+{fmtInr(bonus, 2)}</span>
+                  <div className={cx('flex justify-between', isSecondDeposit ? 'text-em-300' : 'text-gold-300')}>
+                    <span>{isSecondDeposit ? `2nd Deposit Boost (${secondPct}%)` : `First-deposit bonus (${pct}%)`}</span>
+                    <span className="num">+{fmtInr(activeBonus, 2)}</span>
                   </div>
-                  <div className="flex justify-between text-gold-300">
-                    <span>Welcome gift</span>
-                    <span className="num">+{fmtInr(gift)}</span>
+                  <div className={cx('flex justify-between', isSecondDeposit ? 'text-em-300' : 'text-gold-300')}>
+                    <span>{isSecondDeposit ? '2nd-deposit loyalty gift' : 'Welcome gift'}</span>
+                    <span className="num">+{fmtInr(activeGift)}</span>
                   </div>
+                  {isSecondDeposit && profitBoostPct > 0 && (
+                    <div className="flex justify-between text-gold-300">
+                      <span>Strategy profit boost unlocked on confirmation</span>
+                      <span className="num">+{profitBoostPct}%</span>
+                    </div>
+                  )}
                   <div className="flex justify-between border-t border-ink-700 pt-1 text-sm">
                     <span className="text-ink-300">Total credited (INR)</span>
-                    <span className="num text-em-300">{fmtInr(amt + bonus + gift, 2)}</span>
+                    <span className="num text-em-300">{fmtInr(amt + activeBonus + activeGift, 2)}</span>
                   </div>
                 </>
               )}
@@ -421,9 +471,9 @@ function InrDeposit({ d }: { d: InrInfo }) {
       </div>
 
       <Card className="lg:col-span-2" title="Rupee deposit history" pad={false}>
-        {d.deposits.length ? (
+        {deposits.length ? (
           <div className="divide-y divide-ink-800">
-            {d.deposits.map((h) => (
+            {deposits.map((h) => (
               <div key={h.id} className="px-5 py-3 text-sm">
                 <div className="flex items-center justify-between">
                   <span className="num">
@@ -438,8 +488,8 @@ function InrDeposit({ d }: { d: InrInfo }) {
                   <span className="num">{h.reference ? short(h.reference, 6) : 'no reference yet'}</span>
                 </div>
                 {h.status === 'confirmed' && (h.bonusInr > 0 || h.giftInr > 0) && (
-                  <div className="mt-1 text-xs text-gold-300">
-                    Welcome offer: +{fmtInr(h.bonusInr, 2)} bonus{h.giftInr > 0 && ` + ${fmtInr(h.giftInr)} gift`}
+                  <div className="mt-1 text-xs text-em-300">
+                    Deposit offer: +{fmtInr(h.bonusInr, 2)} bonus{h.giftInr > 0 && ` + ${fmtInr(h.giftInr)} gift`}
                   </div>
                 )}
                 {h.status === 'pending' && h.reference && (
@@ -450,7 +500,7 @@ function InrDeposit({ d }: { d: InrInfo }) {
             ))}
           </div>
         ) : (
-          <Empty title="No rupee deposits yet" body="Your first confirmed deposit unlocks the welcome offer." />
+          <Empty title="No rupee deposits yet" body="Your first confirmed deposit unlocks the welcome offer, and your 2nd deposit unlocks the Boost." />
         )}
       </Card>
     </div>

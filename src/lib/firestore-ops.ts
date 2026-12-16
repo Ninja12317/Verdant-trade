@@ -7,7 +7,6 @@ import {
   limit,
   orderBy,
   query,
-  runTransaction,
   setDoc,
   updateDoc,
   where,
@@ -40,6 +39,7 @@ import {
   listPairs,
   MILESTONES,
   newId,
+  normalizeMinInrWithdrawal,
   notify,
   payReferralCommissions,
   postLedger,
@@ -443,10 +443,15 @@ export async function tickBotsForUser(uid: string) {
   const snap = await getDocs(query(collection(db, 'users', uid, 'bots'), where('status', '==', 'running'), limit(50)))
   const running = snap.docs.map((d) => d.data() as BotDoc)
   if (!running.length) return
-  const [tickers, feePct] = await Promise.all([
+  const [tickers, feePct, secondBoostPct, boostRewardSnap] = await Promise.all([
     fetchTickersClient([...new Set(running.map((b) => b.pair))]),
     getSetting<number>('trading_fee_pct'),
+    getSetting<number>('second_deposit_profit_boost_pct'),
+    getDoc(doc(db, 'users', uid, 'rewards', 'inr_second_deposit_boost')).catch(() => null),
   ])
+  const boostStatus = boostRewardSnap?.exists() ? String(boostRewardSnap.data()?.status ?? '') : ''
+  const hasSecondDepositBoost = boostStatus === 'granted' || boostStatus === 'unlocked'
+  const boostFactor = hasSecondDepositBoost && Number(secondBoostPct) > 0 ? 1 + Number(secondBoostPct) / 100 : 1
 
   for (const b of running) {
     const t = tickers.find((x) => x.symbol === b.pair)
@@ -472,6 +477,9 @@ export async function tickBotsForUser(uid: string) {
     } else {
       pnl = move * b.capital * s.capture * lev
       tradesMade = b.strategy === 'dca' ? 1 : Math.abs(move) > 0.003 ? 1 : 0
+    }
+    if (pnl > 0 && boostFactor > 1) {
+      pnl = +(pnl * boostFactor).toFixed(8)
     }
     const fees = tradesMade * b.capital * 0.1 * (feePct / 100)
     pnl = +(pnl - fees).toFixed(8)
@@ -535,8 +543,10 @@ function makeBatchTxDoc(input: {
   type: string
   amount: number
   currency?: Currency
+  network?: string | null
   fee?: number
   status?: string
+  txHash?: string | null
   referenceType?: string | null
   referenceId?: string | number | null
   balanceAfter: number
@@ -554,11 +564,11 @@ function makeBatchTxDoc(input: {
       type: input.type,
       amount: input.amount,
       currency: input.currency ?? 'USDT',
-      network: null,
+      network: input.network ?? null,
       fee: input.fee ?? 0,
       commission: 0,
       status: input.status ?? 'completed',
-      txHash: null,
+      txHash: input.txHash ?? null,
       referenceType: input.referenceType ?? null,
       referenceId: input.referenceId ?? null,
       idempotencyKey: input.idempotencyKey,
@@ -1286,15 +1296,18 @@ export async function getInrInfo() {
     'inrInfo',
     30_000,
     async () => {
-      const [depSnap, wdSnap, settings, offer] = await Promise.all([
+      const [depSnap, cryptoDepSnap, wdSnap, settings, offer] = await Promise.all([
         getDocs(query(collection(db, 'users', u.uid, 'inrDeposits'), orderBy('createdAt', 'desc'), limit(50))),
+        getDocs(query(collection(db, 'users', u.uid, 'deposits'), orderBy('createdAt', 'desc'), limit(50))),
         getDocs(query(collection(db, 'users', u.uid, 'inrWithdrawals'), orderBy('createdAt', 'desc'), limit(50))),
         getAllSettings(),
         inrOfferTerms(),
       ])
       const depositsList = sortDescByDate(depSnap.docs.map((d) => d.data() as InrDepositDoc)).slice(0, 50)
       const withdrawalsList = sortDescByDate(wdSnap.docs.map((d) => d.data() as InrWithdrawalDoc)).slice(0, 50)
-      const first = depositsList.find((d) => d.status === 'confirmed')
+      const confirmedInrCount = depositsList.filter((d) => d.status === 'confirmed').length
+      const confirmedCryptoCount = cryptoDepSnap.docs.filter((d) => d.data().status === 'confirmed').length
+      const confirmedDepositsCount = confirmedInrCount + confirmedCryptoCount
       const since = new Date(Date.now() - 864e5).toISOString()
       const usedToday = withdrawalsList
         .filter((w) => w.createdAt >= since && !['rejected', 'failed'].includes(w.status))
@@ -1308,7 +1321,7 @@ export async function getInrInfo() {
         rateLive: q.live,
         depositMin: Number(settings.inr_deposit_min),
         depositMax: Number(settings.inr_deposit_max),
-        withdrawMin: Number(settings.inr_withdraw_min),
+        withdrawMin: normalizeMinInrWithdrawal(settings.inr_withdraw_min),
         withdrawFeePct: Number(settings.inr_withdraw_fee_pct),
         withdrawDailyLimit: Number(settings.inr_withdraw_daily_limit),
         usedToday,
@@ -1316,7 +1329,10 @@ export async function getInrInfo() {
         payeeName: String(settings.inr_payee_name ?? ''),
         bank: settings.inr_bank as { holder: string; bank: string; account: string; ifsc: string },
         offer,
-        firstDepositDone: Boolean(first),
+        firstDepositDone: confirmedDepositsCount > 0,
+        confirmedDepositsCount,
+        secondDepositUnlocked: confirmedDepositsCount === 1,
+        secondDepositBoostGranted: confirmedDepositsCount >= 2,
         balanceUsdt: u.balance,
         balanceInr: u.balanceInr,
         lockedInr: u.lockedInr,
@@ -1481,8 +1497,10 @@ export async function createInrWithdrawal(data: {
     : await consumeToken(u.uid, 'withdraw_2fa', parsed.code)
   if (!ok) fail('Invalid confirmation code')
 
-  const min = await getSetting<number>('inr_withdraw_min')
-  if (parsed.amountInr < min) fail(`Minimum withdrawal is ${inr(min)}`)
+  const min = normalizeMinInrWithdrawal(await getSetting<number>('inr_withdraw_min'))
+  if (parsed.amountInr < min) {
+    fail(min === 1000 ? 'Minimum withdrawal amount is ₹1,000.' : `Minimum withdrawal amount is ${inr(min)}.`)
+  }
   const feePct = await getSetting<number>('inr_withdraw_fee_pct')
   const limit = await getSetting<number>('inr_withdraw_daily_limit')
   const reviewAbove = await getSetting<number>('withdraw_auto_review_above')
@@ -2356,18 +2374,47 @@ export async function adminList(data: { kind: string; q?: string }) {
   )
 }
 
-async function findSubdocById<T>(subcol: string, id: string): Promise<{ uid: string; data: T } | null> {
-  const users = await listAllUsers()
-  for (const u of users) {
-    const snap = await getDoc(doc(db, 'users', u.uid, subcol, id))
-    if (snap.exists()) return { uid: u.uid, data: snap.data() as T }
+async function findSubdocById<T>(
+  subcol: string,
+  id: string,
+  userId?: string,
+): Promise<{ uid: string; data: T } | null> {
+  if (userId) {
+    const direct = await getDoc(doc(db, 'users', userId, subcol, id))
+    if (direct.exists()) return { uid: userId, data: direct.data() as T }
   }
-  return null
+  const users = await listAllUsers()
+  const snaps = await Promise.all(
+    users.map(async (u) => ({
+      uid: u.uid,
+      snap: await getDoc(doc(db, 'users', u.uid, subcol, id)),
+    })),
+  )
+  const hit = snaps.find((x) => x.snap.exists())
+  return hit ? { uid: hit.uid, data: hit.snap.data() as T } : null
+}
+
+function makeBatchNotification(userId: string, kind: string, title: string, body: string, now: string) {
+  const id = newId('NTF')
+  return {
+    id,
+    row: {
+      id,
+      userId,
+      kind: kind.slice(0, 32),
+      title: title.slice(0, 200),
+      body: body.slice(0, 1000),
+      read: false,
+      emailQueued: false,
+      createdAt: now,
+    },
+  }
 }
 
 export async function adminAction(data: {
   action: string
   id?: number | string
+  userId?: string
   payload?: Record<string, unknown>
 }) {
   const me = await requireAdminUser()
@@ -2377,7 +2424,7 @@ export async function adminAction(data: {
 
   switch (data.action) {
     case 'deposit.confirm': {
-      const found = await findSubdocById<DepositDoc>('deposits', idStr)
+      const found = await findSubdocById<DepositDoc>('deposits', idStr, data.userId)
       if (!found) fail('Not found', 404)
       const d = found.data
       if (d.status !== 'confirmed') {
@@ -2397,149 +2444,250 @@ export async function adminAction(data: {
           confirmations: d.requiredConfirmations,
           updatedAt: now,
         })
-        await notify(
-          d.userId,
-          'deposit',
-          'Deposit confirmed',
-          `${d.credited} USDT (${d.network}) has been credited to your wallet.`,
-        )
-        await payReferralCommissions(d.userId, 'deposit', d.credited, d.id)
-        await evaluateRewards(d.userId)
+        void Promise.all([
+          notify(
+            d.userId,
+            'deposit',
+            'Deposit confirmed',
+            `${d.credited} USDT (${d.network}) has been credited to your wallet.`,
+          ),
+          payReferralCommissions(d.userId, 'deposit', d.credited, d.id),
+          evaluateRewards(d.userId),
+        ]).catch(() => {})
       }
       break
     }
     case 'deposit.reject': {
-      const found = await findSubdocById<DepositDoc>('deposits', idStr)
+      const found = await findSubdocById<DepositDoc>('deposits', idStr, data.userId)
       if (!found) fail('Not found', 404)
       const reason = String(p.reason ?? 'Rejected by compliance')
-      await updateDoc(doc(db, 'users', found.uid, 'deposits', idStr), {
+      const batch = writeBatch(db)
+      batch.update(doc(db, 'users', found.uid, 'deposits', idStr), {
         status: 'rejected',
         reason,
         updatedAt: now,
       })
-      await notify(found.uid, 'deposit', 'Deposit rejected', reason)
+      const ntf = makeBatchNotification(found.uid, 'deposit', 'Deposit rejected', reason, now)
+      batch.set(doc(db, 'users', found.uid, 'notifications', ntf.id), ntf.row)
+      await batch.commit()
       break
     }
     case 'inr_deposit.confirm': {
-      const found = await findSubdocById<InrDepositDoc>('inrDeposits', idStr)
+      const found = await findSubdocById<InrDepositDoc>('inrDeposits', idStr, data.userId)
       if (!found) fail('Not found', 404)
       const d = found.data
       if (d.status !== 'confirmed') {
         if (d.status !== 'pending') fail(`Deposit is ${d.status}`)
         if (!d.reference) fail('User has not submitted a UTR / reference yet')
-        const priorSnap = await getDocs(collection(db, 'users', d.userId, 'inrDeposits'))
-        const prior = priorSnap.docs.some((x) => x.data().status === 'confirmed')
+        const uRef = doc(db, 'users', d.userId)
+        const depTxId = `tx_${safeDocId(`inrdep_${d.id}`)}`
+        const [uSnap, priorInrSnap, priorCryptoSnap, existingDepTxSnap, offer] = await Promise.all([
+          getDoc(uRef),
+          getDocs(query(collection(db, 'users', d.userId, 'inrDeposits'), where('status', '==', 'confirmed'), limit(20))),
+          getDocs(query(collection(db, 'users', d.userId, 'deposits'), where('status', '==', 'confirmed'), limit(20))),
+          getDoc(doc(db, 'users', d.userId, 'transactions', depTxId)),
+          inrOfferTerms(),
+        ])
+        if (!uSnap.exists()) fail('User not found', 404)
+        const userDoc = uSnap.data() as UserDoc
+        const confirmedInrCount = priorInrSnap.docs.filter((x) => x.id !== d.id).length
+        const confirmedCount = confirmedInrCount + priorCryptoSnap.docs.length
         const network = d.method === 'upi' ? 'INR_UPI' : 'INR_BANK'
 
-        await postLedger({
-          userId: d.userId,
-          type: 'deposit',
-          amount: d.amountInr,
-          currency: 'INR',
-          network,
-          referenceType: 'inr_deposit',
-          referenceId: d.id,
-          idempotencyKey: `inrdep_${d.id}`,
-          txHash: d.reference,
-          note: `${inr(d.amountInr)} via ${d.method.toUpperCase()}`,
-        })
-
+        let balInr = Number(userDoc.balanceInr ?? 0)
+        const batch = writeBatch(db)
         let bonusInr = 0
         let giftInr = 0
-        if (!prior) {
-          const t = await inrOfferTerms()
-          bonusInr = Math.min(t.max, +((d.amountInr * t.pct) / 100).toFixed(2))
-          giftInr = t.gift
-          if (bonusInr > 0) {
-            await postLedger({
+
+        if (!existingDepTxSnap.exists()) {
+          balInr = +(balInr + d.amountInr).toFixed(8)
+          const mainTx = makeBatchTxDoc({
+            idempotencyKey: `inrdep_${d.id}`,
+            userId: d.userId,
+            type: 'deposit',
+            amount: d.amountInr,
+            currency: 'INR',
+            network,
+            txHash: d.reference ?? null,
+            referenceType: 'inr_deposit',
+            referenceId: d.id,
+            balanceAfter: balInr,
+            note: `${inr(d.amountInr)} via ${d.method.toUpperCase()}`,
+            now,
+          })
+          batch.set(doc(db, 'users', d.userId, 'transactions', mainTx.docId), mainTx.row)
+
+          if (confirmedCount === 0) {
+            bonusInr = Math.min(offer.max, +((d.amountInr * offer.pct) / 100).toFixed(2))
+            giftInr = offer.gift
+            if (bonusInr > 0) {
+              balInr = +(balInr + bonusInr).toFixed(8)
+              const bonusTx = makeBatchTxDoc({
+                idempotencyKey: `inrbonus_${d.id}`,
+                userId: d.userId,
+                type: 'reward',
+                amount: bonusInr,
+                currency: 'INR',
+                network,
+                referenceType: 'inr_deposit',
+                referenceId: d.id,
+                balanceAfter: balInr,
+                note: `First deposit bonus ${offer.pct}% (${inr(bonusInr)})`,
+                now,
+              })
+              batch.set(doc(db, 'users', d.userId, 'transactions', bonusTx.docId), bonusTx.row)
+              batch.set(doc(db, 'users', d.userId, 'rewards', 'inr_first_deposit_bonus'), {
+                id: 'inr_first_deposit_bonus',
+                userId: d.userId,
+                programKey: 'inr_first_deposit_bonus',
+                title: `First rupee deposit bonus (${offer.pct}%) · ${inr(bonusInr)}`.slice(0, 160),
+                amount: bonusInr,
+                points: 0,
+                status: 'granted',
+                conditions: offer.text.slice(0, 1000),
+                expiresAt: null,
+                createdAt: now,
+              })
+            }
+            if (giftInr > 0) {
+              balInr = +(balInr + giftInr).toFixed(8)
+              const giftTx = makeBatchTxDoc({
+                idempotencyKey: `inrgift_${d.id}`,
+                userId: d.userId,
+                type: 'reward',
+                amount: giftInr,
+                currency: 'INR',
+                network,
+                referenceType: 'inr_deposit',
+                referenceId: d.id,
+                balanceAfter: balInr,
+                note: `Welcome gift ${inr(giftInr)}`,
+                now,
+              })
+              batch.set(doc(db, 'users', d.userId, 'transactions', giftTx.docId), giftTx.row)
+              batch.set(doc(db, 'users', d.userId, 'rewards', 'inr_welcome_gift'), {
+                id: 'inr_welcome_gift',
+                userId: d.userId,
+                programKey: 'inr_welcome_gift',
+                title: `Welcome gift · ${inr(giftInr)}`.slice(0, 160),
+                amount: giftInr,
+                points: 0,
+                status: 'granted',
+                conditions: offer.text.slice(0, 1000),
+                expiresAt: null,
+                createdAt: now,
+              })
+            }
+          } else if (confirmedCount === 1) {
+            bonusInr = Math.min(offer.secondMax, +((d.amountInr * offer.secondPct) / 100).toFixed(2))
+            giftInr = offer.secondGift
+            if (bonusInr > 0) {
+              balInr = +(balInr + bonusInr).toFixed(8)
+              const bonusTx = makeBatchTxDoc({
+                idempotencyKey: `inrbonus_${d.id}`,
+                userId: d.userId,
+                type: 'reward',
+                amount: bonusInr,
+                currency: 'INR',
+                network,
+                referenceType: 'inr_deposit',
+                referenceId: d.id,
+                balanceAfter: balInr,
+                note: `2nd Deposit Boost ${offer.secondPct}% (${inr(bonusInr)})`,
+                now,
+              })
+              batch.set(doc(db, 'users', d.userId, 'transactions', bonusTx.docId), bonusTx.row)
+            }
+            if (giftInr > 0) {
+              balInr = +(balInr + giftInr).toFixed(8)
+              const giftTx = makeBatchTxDoc({
+                idempotencyKey: `inrgift_${d.id}`,
+                userId: d.userId,
+                type: 'reward',
+                amount: giftInr,
+                currency: 'INR',
+                network,
+                referenceType: 'inr_deposit',
+                referenceId: d.id,
+                balanceAfter: balInr,
+                note: `2nd Deposit Boost gift ${inr(giftInr)}`,
+                now,
+              })
+              batch.set(doc(db, 'users', d.userId, 'transactions', giftTx.docId), giftTx.row)
+            }
+            batch.set(doc(db, 'users', d.userId, 'rewards', 'inr_second_deposit_boost'), {
+              id: 'inr_second_deposit_boost',
               userId: d.userId,
-              type: 'reward',
-              amount: bonusInr,
-              currency: 'INR',
-              network,
-              referenceType: 'inr_deposit',
-              referenceId: d.id,
-              idempotencyKey: `inrbonus_${d.id}`,
-              note: `First deposit bonus ${t.pct}% (${inr(bonusInr)})`,
-            })
-            await setDoc(doc(db, 'users', d.userId, 'rewards', 'inr_first_deposit_bonus'), {
-              id: 'inr_first_deposit_bonus',
-              userId: d.userId,
-              programKey: 'inr_first_deposit_bonus',
-              title: `First rupee deposit bonus (${t.pct}%) · ${inr(bonusInr)}`,
-              amount: bonusInr,
+              programKey: 'inr_second_deposit_boost',
+              title: `Second deposit boost (${offer.secondPct}% + ${offer.profitBoostPct}% profit boost)`.slice(0, 160),
+              amount: +(bonusInr + giftInr).toFixed(2),
               points: 0,
               status: 'granted',
-              conditions: t.text,
+              conditions: offer.secondText.slice(0, 1000),
               expiresAt: null,
               createdAt: now,
             })
           }
-          if (giftInr > 0) {
-            await postLedger({
-              userId: d.userId,
-              type: 'reward',
-              amount: giftInr,
-              currency: 'INR',
-              network,
-              referenceType: 'inr_deposit',
-              referenceId: d.id,
-              idempotencyKey: `inrgift_${d.id}`,
-              note: `Welcome gift ${inr(giftInr)}`,
-            })
-            await setDoc(doc(db, 'users', d.userId, 'rewards', 'inr_welcome_gift'), {
-              id: 'inr_welcome_gift',
-              userId: d.userId,
-              programKey: 'inr_welcome_gift',
-              title: `Welcome gift · ${inr(giftInr)}`,
-              amount: giftInr,
-              points: 0,
-              status: 'granted',
-              conditions: t.text,
-              expiresAt: null,
-              createdAt: now,
-            })
-          }
+          batch.update(uRef, { balanceInr: balInr, updatedAt: now })
         }
-        await updateDoc(doc(db, 'users', d.userId, 'inrDeposits', d.id), {
+
+        batch.update(doc(db, 'users', d.userId, 'inrDeposits', d.id), {
           status: 'confirmed',
           bonusInr,
           giftInr,
           reviewedBy: me.uid,
           updatedAt: now,
         })
-        await notify(
+        const offerSummary =
+          confirmedCount === 1
+            ? bonusInr || giftInr || offer.profitBoostPct
+              ? ` 2nd Deposit Boost applied: ${bonusInr ? `${inr(bonusInr)} boost bonus` : ''}${bonusInr && giftInr ? ' + ' : ''}${giftInr ? `${inr(giftInr)} loyalty gift` : ''}${offer.profitBoostPct > 0 ? ` + ${offer.profitBoostPct}% strategy profit boost` : ''}.`
+              : ''
+            : bonusInr || giftInr
+              ? ` Welcome offer applied: ${bonusInr ? `${inr(bonusInr)} first-deposit bonus` : ''}${bonusInr && giftInr ? ' + ' : ''}${giftInr ? `${inr(giftInr)} gift` : ''}.`
+              : ''
+        const ntf = makeBatchNotification(
           d.userId,
           'deposit',
           'Rupee deposit confirmed',
-          `${inr(d.amountInr)} received via ${d.method.toUpperCase()} and credited to your INR balance.${bonusInr || giftInr ? ` Welcome offer applied: ${bonusInr ? `${inr(bonusInr)} first-deposit bonus` : ''}${bonusInr && giftInr ? ' + ' : ''}${giftInr ? `${inr(giftInr)} gift` : ''}.` : ''}`,
+          `${inr(d.amountInr)} received via ${d.method.toUpperCase()} and credited to your INR balance.${offerSummary}`,
+          now,
         )
-        await payReferralCommissions(d.userId, 'deposit', d.amountInr, `inr_${d.id}`, 'INR')
-        await evaluateRewards(d.userId)
+        batch.set(doc(db, 'users', d.userId, 'notifications', ntf.id), ntf.row)
+        await batch.commit()
+
+        void Promise.all([
+          payReferralCommissions(d.userId, 'deposit', d.amountInr, `inr_${d.id}`, 'INR'),
+          evaluateRewards(d.userId),
+        ]).catch(() => {})
       }
       break
     }
     case 'inr_deposit.reject': {
-      const found = await findSubdocById<InrDepositDoc>('inrDeposits', idStr)
+      const found = await findSubdocById<InrDepositDoc>('inrDeposits', idStr, data.userId)
       if (!found || found.data.status !== 'pending') fail('Deposit is not pending')
       const d = found.data
       const reason = String(p.reason ?? 'Payment not found on statement')
-      await updateDoc(doc(db, 'users', d.userId, 'inrDeposits', d.id), {
+      const batch = writeBatch(db)
+      batch.update(doc(db, 'users', d.userId, 'inrDeposits', d.id), {
         status: 'rejected',
         reason,
         reviewedBy: me.uid,
         updatedAt: now,
       })
-      await notify(
+      const ntf = makeBatchNotification(
         d.userId,
         'deposit',
         'Rupee deposit rejected',
         `${inr(d.amountInr)} (ref ${d.reference ?? 'none'}) could not be matched: ${reason}. If you did pay, contact support with your payment screenshot.`,
+        now,
       )
+      batch.set(doc(db, 'users', d.userId, 'notifications', ntf.id), ntf.row)
+      await batch.commit()
       break
     }
     case 'inr_withdrawal.advance': {
-      const found = await findSubdocById<InrWithdrawalDoc>('inrWithdrawals', idStr)
+      const found = await findSubdocById<InrWithdrawalDoc>('inrWithdrawals', idStr, data.userId)
       if (!found) fail('Not found')
       const w = found.data
       const flow: Record<string, string> = {
@@ -2554,69 +2702,98 @@ export async function adminAction(data: {
       if (next === 'completed') {
         reference = z.string().trim().min(6, 'Enter the payout UTR / reference from your bank or UPI app').parse(p.reference)
       }
-      await updateDoc(doc(db, 'users', w.userId, 'inrWithdrawals', w.id), {
+      const batch = writeBatch(db)
+      batch.update(doc(db, 'users', w.userId, 'inrWithdrawals', w.id), {
         status: next,
         reference,
         reviewedBy: me.uid,
         updatedAt: now,
       })
       if (next === 'completed') {
-        await runTransaction(db, async (tx) => {
-          const uRef = doc(db, 'users', w.userId)
-          const uSnap = await tx.get(uRef)
-          if (uSnap.exists()) {
-            const locked = Number((uSnap.data() as UserDoc).lockedInr ?? 0)
-            tx.update(uRef, { lockedInr: Math.max(0, +(locked - w.amountInr).toFixed(8)), updatedAt: now })
-          }
-          const tRef = doc(db, 'users', w.userId, 'transactions', `tx_${safeDocId(`inrwd_${w.id}`)}`)
-          tx.update(tRef, { status: 'completed', txHash: reference, updatedAt: now })
-        }).catch(() => {})
+        const uRef = doc(db, 'users', w.userId)
+        const tRef = doc(db, 'users', w.userId, 'transactions', `tx_${safeDocId(`inrwd_${w.id}`)}`)
+        const [uSnap, tSnap] = await Promise.all([getDoc(uRef), getDoc(tRef)])
+        if (uSnap.exists()) {
+          const locked = Number((uSnap.data() as UserDoc).lockedInr ?? 0)
+          batch.update(uRef, { lockedInr: Math.max(0, +(locked - w.amountInr).toFixed(8)), updatedAt: now })
+        }
+        if (tSnap.exists()) {
+          batch.update(tRef, { status: 'completed', txHash: reference, updatedAt: now })
+        }
       }
-      await notify(
+      const ntf = makeBatchNotification(
         w.userId,
         'withdrawal',
         `Rupee withdrawal ${next.replace('_', ' ')}`,
         next === 'completed'
           ? `${inr(w.receivableInr)} sent via ${w.method.toUpperCase()}. Reference ${reference}.`
           : `Your withdrawal of ${inr(w.amountInr)} is now ${next.replace('_', ' ')}.`,
+        now,
       )
+      batch.set(doc(db, 'users', w.userId, 'notifications', ntf.id), ntf.row)
+      await batch.commit()
       break
     }
     case 'inr_withdrawal.reject':
     case 'inr_withdrawal.fail': {
-      const found = await findSubdocById<InrWithdrawalDoc>('inrWithdrawals', idStr)
+      const found = await findSubdocById<InrWithdrawalDoc>('inrWithdrawals', idStr, data.userId)
       if (!found || ['completed', 'rejected', 'failed'].includes(found.data.status)) {
         fail('Cannot change this withdrawal')
       }
       const w = found.data
       const st = data.action.endsWith('reject') ? 'rejected' : 'failed'
       const reason = String(p.reason ?? 'Compliance review')
-      await updateDoc(doc(db, 'users', w.userId, 'inrWithdrawals', w.id), {
+      const uRef = doc(db, 'users', w.userId)
+      const tRef = doc(db, 'users', w.userId, 'transactions', `tx_${safeDocId(`inrwd_${w.id}`)}`)
+      const refundTxId = `tx_${safeDocId(`inrwdrefund_${w.id}`)}`
+      const [uSnap, tSnap, rSnap] = await Promise.all([
+        getDoc(uRef),
+        getDoc(tRef),
+        getDoc(doc(db, 'users', w.userId, 'transactions', refundTxId)),
+      ])
+      if (!uSnap.exists()) fail('User not found', 404)
+      const uDoc = uSnap.data() as UserDoc
+      const batch = writeBatch(db)
+      batch.update(doc(db, 'users', w.userId, 'inrWithdrawals', w.id), {
         status: st,
         reason,
         reviewedBy: me.uid,
         updatedAt: now,
       })
-      await updateDoc(doc(db, 'users', w.userId, 'transactions', `tx_${safeDocId(`inrwd_${w.id}`)}`), {
-        status: st,
-        updatedAt: now,
-      }).catch(() => {})
-      await postLedger({
-        userId: w.userId,
-        type: 'withdrawal_refund',
-        amount: w.amountInr,
-        currency: 'INR',
-        referenceType: 'inr_withdrawal',
-        referenceId: w.id,
-        idempotencyKey: `inrwdrefund_${w.id}`,
-        lockDelta: -w.amountInr,
-        note: `Refund: rupee withdrawal ${st}`,
-      })
-      await notify(w.userId, 'withdrawal', `Rupee withdrawal ${st}`, `${inr(w.amountInr)} returned to your balance. Reason: ${reason}`)
+      if (tSnap.exists()) {
+        batch.update(tRef, { status: st, updatedAt: now })
+      }
+      if (!rSnap.exists()) {
+        const nextBalInr = +(Number(uDoc.balanceInr ?? 0) + w.amountInr).toFixed(8)
+        const nextLockedInr = Math.max(0, +(Number(uDoc.lockedInr ?? 0) - w.amountInr).toFixed(8))
+        batch.update(uRef, { balanceInr: nextBalInr, lockedInr: nextLockedInr, updatedAt: now })
+        const refundTx = makeBatchTxDoc({
+          idempotencyKey: `inrwdrefund_${w.id}`,
+          userId: w.userId,
+          type: 'withdrawal_refund',
+          amount: w.amountInr,
+          currency: 'INR',
+          referenceType: 'inr_withdrawal',
+          referenceId: w.id,
+          balanceAfter: nextBalInr,
+          note: `Refund: rupee withdrawal ${st}`,
+          now,
+        })
+        batch.set(doc(db, 'users', w.userId, 'transactions', refundTx.docId), refundTx.row)
+      }
+      const ntf = makeBatchNotification(
+        w.userId,
+        'withdrawal',
+        `Rupee withdrawal ${st}`,
+        `${inr(w.amountInr)} returned to your balance. Reason: ${reason}`,
+        now,
+      )
+      batch.set(doc(db, 'users', w.userId, 'notifications', ntf.id), ntf.row)
+      await batch.commit()
       break
     }
     case 'withdrawal.advance': {
-      const found = await findSubdocById<WithdrawalDoc>('withdrawals', idStr)
+      const found = await findSubdocById<WithdrawalDoc>('withdrawals', idStr, data.userId)
       if (!found) fail('Not found')
       const w = found.data
       const flow: Record<string, string> = {
@@ -2632,79 +2809,112 @@ export async function adminAction(data: {
         if (!p.txHash) fail('Enter the on-chain tx hash to complete')
         txHash = String(p.txHash)
       }
-      await updateDoc(doc(db, 'users', w.userId, 'withdrawals', w.id), {
+      const batch = writeBatch(db)
+      batch.update(doc(db, 'users', w.userId, 'withdrawals', w.id), {
         status: next,
         txHash,
         reviewedBy: me.uid,
         updatedAt: now,
       })
       if (next === 'completed') {
-        await runTransaction(db, async (tx) => {
-          const uRef = doc(db, 'users', w.userId)
-          const uSnap = await tx.get(uRef)
-          if (uSnap.exists()) {
-            const locked = Number((uSnap.data() as UserDoc).locked ?? 0)
-            tx.update(uRef, { locked: Math.max(0, +(locked - w.amount).toFixed(8)), updatedAt: now })
-          }
-          const tRef = doc(db, 'users', w.userId, 'transactions', `tx_${safeDocId(`wd_${w.id}`)}`)
-          tx.update(tRef, { status: 'completed', txHash, updatedAt: now })
-        }).catch(() => {})
+        const uRef = doc(db, 'users', w.userId)
+        const tRef = doc(db, 'users', w.userId, 'transactions', `tx_${safeDocId(`wd_${w.id}`)}`)
+        const [uSnap, tSnap] = await Promise.all([getDoc(uRef), getDoc(tRef)])
+        if (uSnap.exists()) {
+          const locked = Number((uSnap.data() as UserDoc).locked ?? 0)
+          batch.update(uRef, { locked: Math.max(0, +(locked - w.amount).toFixed(8)), updatedAt: now })
+        }
+        if (tSnap.exists()) {
+          batch.update(tRef, { status: 'completed', txHash, updatedAt: now })
+        }
       }
-      await notify(
+      const ntf = makeBatchNotification(
         w.userId,
         'withdrawal',
         `Withdrawal ${next.replace('_', ' ')}`,
         next === 'completed'
           ? `${w.receivable} USDT sent. Tx ${txHash!.slice(0, 14)}…`
           : `Your withdrawal of ${w.amount} USDT is now ${next}.`,
+        now,
       )
+      batch.set(doc(db, 'users', w.userId, 'notifications', ntf.id), ntf.row)
+      await batch.commit()
       break
     }
     case 'withdrawal.reject':
     case 'withdrawal.fail': {
-      const found = await findSubdocById<WithdrawalDoc>('withdrawals', idStr)
+      const found = await findSubdocById<WithdrawalDoc>('withdrawals', idStr, data.userId)
       if (!found || ['completed', 'rejected', 'failed'].includes(found.data.status)) {
         fail('Cannot change this withdrawal')
       }
       const w = found.data
       const st = data.action.endsWith('reject') ? 'rejected' : 'failed'
       const reason = String(p.reason ?? 'Compliance review')
-      await updateDoc(doc(db, 'users', w.userId, 'withdrawals', w.id), {
+      const uRef = doc(db, 'users', w.userId)
+      const tRef = doc(db, 'users', w.userId, 'transactions', `tx_${safeDocId(`wd_${w.id}`)}`)
+      const refundTxId = `tx_${safeDocId(`wdrefund_${w.id}`)}`
+      const [uSnap, tSnap, rSnap] = await Promise.all([
+        getDoc(uRef),
+        getDoc(tRef),
+        getDoc(doc(db, 'users', w.userId, 'transactions', refundTxId)),
+      ])
+      if (!uSnap.exists()) fail('User not found', 404)
+      const uDoc = uSnap.data() as UserDoc
+      const batch = writeBatch(db)
+      batch.update(doc(db, 'users', w.userId, 'withdrawals', w.id), {
         status: st,
         reason,
         reviewedBy: me.uid,
         updatedAt: now,
       })
-      await updateDoc(doc(db, 'users', w.userId, 'transactions', `tx_${safeDocId(`wd_${w.id}`)}`), {
-        status: st,
-        updatedAt: now,
-      }).catch(() => {})
-      await postLedger({
-        userId: w.userId,
-        type: 'withdrawal_refund',
-        amount: w.amount,
-        referenceType: 'withdrawal',
-        referenceId: w.id,
-        idempotencyKey: `wdrefund_${w.id}`,
-        lockDelta: -w.amount,
-        note: `Refund: withdrawal ${st}`,
-      })
-      await notify(w.userId, 'withdrawal', `Withdrawal ${st}`, `${w.amount} USDT returned to your balance. Reason: ${reason}`)
+      if (tSnap.exists()) {
+        batch.update(tRef, { status: st, updatedAt: now })
+      }
+      if (!rSnap.exists()) {
+        const nextBal = +(Number(uDoc.balance ?? 0) + w.amount).toFixed(8)
+        const nextLocked = Math.max(0, +(Number(uDoc.locked ?? 0) - w.amount).toFixed(8))
+        batch.update(uRef, { balance: nextBal, locked: nextLocked, updatedAt: now })
+        const refundTx = makeBatchTxDoc({
+          idempotencyKey: `wdrefund_${w.id}`,
+          userId: w.userId,
+          type: 'withdrawal_refund',
+          amount: w.amount,
+          referenceType: 'withdrawal',
+          referenceId: w.id,
+          balanceAfter: nextBal,
+          note: `Refund: withdrawal ${st}`,
+          now,
+        })
+        batch.set(doc(db, 'users', w.userId, 'transactions', refundTx.docId), refundTx.row)
+      }
+      const ntf = makeBatchNotification(
+        w.userId,
+        'withdrawal',
+        `Withdrawal ${st}`,
+        `${w.amount} USDT returned to your balance. Reason: ${reason}`,
+        now,
+      )
+      batch.set(doc(db, 'users', w.userId, 'notifications', ntf.id), ntf.row)
+      await batch.commit()
       break
     }
     case 'kyc.approve':
     case 'kyc.reject': {
       const st = data.action.endsWith('approve') ? 'approved' : 'rejected'
-      await updateDoc(doc(db, 'users', idStr), { kycStatus: st, updatedAt: now })
-      await updateDoc(doc(db, 'referralSignups', idStr), { kyc: st }).catch(() => {})
-      await notify(
+      const batch = writeBatch(db)
+      batch.update(doc(db, 'users', idStr), { kycStatus: st, updatedAt: now })
+      const ntf = makeBatchNotification(
         idStr,
         'kyc',
         `KYC ${st}`,
         st === 'approved'
           ? 'Your identity is verified. Withdrawals are now enabled.'
           : `Verification was not successful: ${p.reason ?? 'documents unreadable'}. You may resubmit.`,
+        now,
       )
+      batch.set(doc(db, 'users', idStr, 'notifications', ntf.id), ntf.row)
+      await batch.commit()
+      void updateDoc(doc(db, 'referralSignups', idStr), { kyc: st }).catch(() => {})
       break
     }
     case 'user.suspend':
@@ -2725,25 +2935,45 @@ export async function adminAction(data: {
     case 'user.adjust': {
       const amt = z.number().parse(p.amount)
       const cur = z.enum(['USDT', 'INR']).catch('USDT').parse(String(p.currency ?? 'USDT').toUpperCase()) as Currency
-      await postLedger({
+      const uRef = doc(db, 'users', idStr)
+      const uSnap = await getDoc(uRef)
+      if (!uSnap.exists()) fail('User not found', 404)
+      const uDoc = uSnap.data() as UserDoc
+      const field = cur === 'INR' ? 'balanceInr' : 'balance'
+      const prev = Number(uDoc[field] ?? 0)
+      const nextBal = +(prev + amt).toFixed(8)
+      if (nextBal < 0) fail('Adjustment exceeds available balance')
+      const batch = writeBatch(db)
+      batch.update(uRef, { [field]: nextBal, updatedAt: now })
+      const adjTx = makeBatchTxDoc({
+        idempotencyKey: `adj_${newId('A')}`,
         userId: idStr,
         type: 'adjustment',
         amount: amt,
         currency: cur,
+        balanceAfter: nextBal,
         note: `Admin adjustment: ${p.reason ?? ''}`,
+        now,
       })
-      await notify(
+      batch.set(doc(db, 'users', idStr, 'transactions', adjTx.docId), adjTx.row)
+      const ntf = makeBatchNotification(
         idStr,
         'security',
         'Balance adjustment',
         `An administrator applied a ${amt > 0 ? 'credit' : 'debit'} of ${cur === 'INR' ? inr(Math.abs(amt)) : `${Math.abs(amt)} USDT`}. ${p.reason ?? ''}`,
+        now,
       )
+      batch.set(doc(db, 'users', idStr, 'notifications', ntf.id), ntf.row)
+      await batch.commit()
       break
     }
     case 'settings.update': {
-      for (const [k, v] of Object.entries(p)) {
-        await setDoc(doc(db, 'settings', k), { key: k, value: v, updatedBy: me.uid, updatedAt: now })
+      const batch = writeBatch(db)
+      for (const [k, rawVal] of Object.entries(p)) {
+        const val = k === 'inr_withdraw_min' ? normalizeMinInrWithdrawal(rawVal) : rawVal
+        batch.set(doc(db, 'settings', k), { key: k, value: val, updatedBy: me.uid, updatedAt: now })
       }
+      await batch.commit()
       break
     }
     case 'pair.toggle': {
@@ -2808,7 +3038,7 @@ export async function adminAction(data: {
       break
     }
     case 'bot.stop': {
-      const found = await findSubdocById<BotDoc>('bots', idStr)
+      const found = await findSubdocById<BotDoc>('bots', idStr, data.userId)
       if (found && found.data.status !== 'stopped') {
         const b = found.data
         await postLedger({
@@ -2851,7 +3081,7 @@ export async function adminAction(data: {
       fail('Unknown action')
   }
 
-  await audit(me.uid, `admin.${data.action}`, data.action.split('.')[0], idStr, p)
+  void audit(me.uid, `admin.${data.action}`, data.action.split('.')[0], idStr, p).catch(() => {})
   invalidateSettingsCache()
   invalidatePairsCache()
   invalidateNftCache()

@@ -266,6 +266,14 @@ async function loadOrCreateUserProfile(
   return profile
 }
 
+export const MIN_INR_WITHDRAWAL_FLOOR = 1000
+
+export function normalizeMinInrWithdrawal(raw: unknown): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < MIN_INR_WITHDRAWAL_FLOOR) return MIN_INR_WITHDRAWAL_FLOOR
+  return n
+}
+
 export async function getAllSettings(): Promise<Record<string, unknown>> {
   return readCachedSettings(async () => {
     const out: Record<string, unknown> = { ...DEFAULT_SETTINGS }
@@ -275,6 +283,7 @@ export async function getAllSettings(): Promise<Record<string, unknown>> {
         out[d.id] = d.data().value
       })
     } catch {}
+    out.inr_withdraw_min = normalizeMinInrWithdrawal(out.inr_withdraw_min)
     return out
   })
 }
@@ -595,13 +604,30 @@ export async function inrOfferTerms() {
   const pct = Number(s.inr_first_deposit_bonus_pct ?? DEFAULT_SETTINGS.inr_first_deposit_bonus_pct)
   const max = Number(s.inr_first_deposit_bonus_max ?? DEFAULT_SETTINGS.inr_first_deposit_bonus_max)
   const gift = Number(s.inr_welcome_gift ?? DEFAULT_SETTINGS.inr_welcome_gift)
-  const wMin = Number(s.inr_withdraw_min ?? DEFAULT_SETTINGS.inr_withdraw_min)
+  const secondPct = Number(
+    s.inr_second_deposit_bonus_pct ?? DEFAULT_SETTINGS.inr_second_deposit_bonus_pct ?? pct * 2,
+  )
+  const secondMax = Number(
+    s.inr_second_deposit_bonus_max ?? DEFAULT_SETTINGS.inr_second_deposit_bonus_max ?? max * 2,
+  )
+  const secondGift = Number(
+    s.inr_second_deposit_gift ?? DEFAULT_SETTINGS.inr_second_deposit_gift ?? 250,
+  )
+  const profitBoostPct = Number(
+    s.second_deposit_profit_boost_pct ?? DEFAULT_SETTINGS.second_deposit_profit_boost_pct ?? 15,
+  )
+  const wMin = normalizeMinInrWithdrawal(s.inr_withdraw_min)
   const cvFee = Number(s.convert_fee_pct ?? DEFAULT_SETTINGS.convert_fee_pct)
   return {
     pct,
     max,
     gift,
-    text: `On your first confirmed rupee deposit you receive a ${pct}% deposit bonus (capped at ${inr(max)}) plus a one-time ${inr(gift)} welcome gift. Both are credited in rupees to your INR balance, once per account, are not investment income and can be withdrawn to UPI or bank under the normal withdrawal rules (email + KYC verified, minimum ${inr(wMin)}). Rupees are never converted to USDT automatically; converting is optional and charges a ${cvFee}% fee.`,
+    secondPct,
+    secondMax,
+    secondGift,
+    profitBoostPct,
+    text: `On your first confirmed rupee deposit you receive a ${pct}% deposit bonus (capped at ${inr(max)}) plus a one-time ${inr(gift)} welcome gift. Both are credited in rupees to your INR balance, can be withdrawn after KYC under normal rules (minimum ${inr(wMin)}), and your 2nd deposit unlocks an even higher +${secondPct}% boost!`,
+    secondText: `2nd Deposit Boost unlocked: your 2nd confirmed deposit earns +${secondPct}% bonus (up to ${inr(secondMax)}), +${inr(secondGift)} bonus gift in INR, and a +${profitBoostPct}% profit boost on eligible profitable bot strategies. Minimum INR withdrawal is ${inr(wMin)}. Optional conversion to USDT charges a ${cvFee}% fee.`,
   }
 }
 

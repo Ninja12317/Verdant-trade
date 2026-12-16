@@ -4,6 +4,7 @@ import { ToastProvider } from '../components/ui'
 import { AuthProvider } from '../lib/auth'
 import { WorkspaceProvider } from '../lib/workspace-store'
 import { ThemeProvider, THEME_INIT_SCRIPT } from '../lib/theme'
+import { CurrencyProvider } from '../lib/currency'
 import { VerdantAIProvider } from '../components/VerdantAI'
 import '../styles.css'
 
@@ -49,9 +50,11 @@ export const Route = createRootRoute({
       <ToastProvider>
         <AuthProvider>
           <WorkspaceProvider>
-            <VerdantAIProvider>
-              <Outlet />
-            </VerdantAIProvider>
+            <CurrencyProvider>
+              <VerdantAIProvider>
+                <Outlet />
+              </VerdantAIProvider>
+            </CurrencyProvider>
           </WorkspaceProvider>
         </AuthProvider>
       </ToastProvider>
