@@ -23,6 +23,7 @@ import {
   LineChart,
   Sun,
   Moon,
+  Trophy,
 } from 'lucide-react'
 import { logout } from '../server/auth'
 import { DemoTag } from './ui'
@@ -162,7 +163,7 @@ export const Footer = () => (
   </footer>
 )
 
-const NAV = [
+const NAV: Array<{ to: string; label: string; icon: typeof LayoutDashboard; live?: boolean }> = [
   { to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { to: '/wallet', label: 'Wallet', icon: Wallet },
   { to: '/deposit', label: 'Deposit', icon: ArrowDownToLine },
@@ -171,6 +172,7 @@ const NAV = [
   { to: '/trade', label: 'Trade', icon: CandlestickChart },
   { to: '/markets', label: 'Markets', icon: LineChart },
   { to: '/bots', label: 'Trading bots', icon: Bot },
+  { to: '/bounties', label: 'Bounty Rewards', icon: Trophy, live: true },
   { to: '/nft', label: 'NFT market', icon: Images },
   { to: '/my-nfts', label: 'My NFTs', icon: Gem },
   { to: '/rewards', label: 'Rewards & VIP', icon: Gift },
@@ -178,7 +180,7 @@ const NAV = [
   { to: '/kyc', label: 'Verification', icon: ShieldCheck },
   { to: '/profile', label: 'Profile & security', icon: UserCircle },
   { to: '/help', label: 'Help center', icon: LifeBuoy },
-] as const
+]
 
 export function AppShell({
   me,
@@ -227,7 +229,13 @@ export function AppShell({
         {NAV.map((n) => (
           <Link key={n.to} to={n.to} search={{}} className="navlink" onClick={() => setOpen(false)}>
             <n.icon size={16} />
-            {n.label}
+            <span>{n.label}</span>
+            {n.live && (
+              <span className="ml-auto inline-flex items-center gap-1 rounded-full border border-em-500/30 bg-em-900 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-em-300">
+                <span className="h-1.5 w-1.5 rounded-full bg-em-400 animate-pulse" />
+                LIVE
+              </span>
+            )}
           </Link>
         ))}
         {me.role === 'admin' && (

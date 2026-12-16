@@ -167,6 +167,26 @@ footer a { transition: color .18s ease; }
 @media (max-width: 767px) {
   .glass { background: var(--glass-mobile-bg); backdrop-filter: none; }
 }
+@keyframes bounty-marquee {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-50%); }
+}
+@keyframes bounty-pop {
+  0% { transform: scale(0.92); opacity: 0.7; }
+  45% { transform: scale(1.12); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+.bounty-marquee-track {
+  display: flex;
+  width: max-content;
+  animation: bounty-marquee 34s linear infinite;
+}
+.bounty-marquee-track:hover {
+  animation-play-state: paused;
+}
+.bounty-pop {
+  animation: bounty-pop 0.45s var(--ease-out);
+}
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   *, *::before, *::after { animation: none !important; transition: none !important; }

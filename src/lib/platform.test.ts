@@ -235,3 +235,74 @@ describe('display currency conversion and INR formatting', () => {
     expect(formatDisplayMoney(-25, 'INR', { signed: true })).toBe('−₹25.00')
   })
 })
+
+import {
+  MIN_BOUNTY_ENTRY_INR,
+  computeClaimableShareInr,
+  evaluateBountyEligibility,
+  inrToUsdtEntry,
+  usdtToInrEntry,
+} from './bounties'
+import { createInitialSimulationState, stepSimulationState } from './bountySimulation'
+
+describe('Bounty Rewards domain logic & ambient simulation', () => {
+  it('enforces ₹10 minimum entry and converts INR ⇄ USDT/USD accurately', () => {
+    expect(MIN_BOUNTY_ENTRY_INR).toBe(10)
+    const usdt = inrToUsdtEntry(10, 92.16)
+    expect(usdt).toBeCloseTo(0.108507, 5)
+    expect(usdtToInrEntry(usdt, 92.16)).toBeCloseTo(10, 1)
+  })
+
+  it('enforces all 4 live eligibility checks with Demo Preview support on KYC', () => {
+    const blocked = evaluateBountyEligibility({
+      user: { emailVerified: false, kycStatus: 'none', twoFactorEnabled: false },
+      isDemo: false,
+      tradesCount: 0,
+      botsCount: 0,
+      confirmedDepositsCount: 0,
+    })
+    expect(blocked.completedCount).toBe(0)
+    expect(blocked.allMet).toBe(false)
+
+    const liveEligible = evaluateBountyEligibility({
+      user: { emailVerified: true, kycStatus: 'approved', twoFactorEnabled: true },
+      isDemo: false,
+      tradesCount: 1,
+      botsCount: 0,
+      confirmedDepositsCount: 0,
+    })
+    expect(liveEligible.completedCount).toBe(4)
+    expect(liveEligible.allMet).toBe(true)
+
+    const demoPreview = evaluateBountyEligibility({
+      user: { emailVerified: true, kycStatus: 'none', twoFactorEnabled: true },
+      isDemo: true,
+      tradesCount: 0,
+      botsCount: 1,
+      confirmedDepositsCount: 0,
+    })
+    expect(demoPreview.allMet).toBe(true)
+    expect(demoPreview.criteria.find((c) => c.key === 'kyc')?.demoPreview).toBe(true)
+  })
+
+  it('caps 2x doubling claimable shares cleanly while guaranteeing at least 2x entry up to cap', () => {
+    expect(
+      computeClaimableShareInr({ currentPoolInr: 3200, participantCount: 4, maxCapInr: 50000 }, { amountInr: 100 }),
+    ).toBe(800)
+    expect(
+      computeClaimableShareInr({ currentPoolInr: 120000, participantCount: 2, maxCapInr: 50000 }, { amountInr: 100 }),
+    ).toBe(50000)
+  })
+
+  it('steps simulated ambient pools cleanly client-side within caps and appends live ticker items', () => {
+    const t0 = Date.now()
+    const s0 = createInitialSimulationState(t0)
+    const s1 = stepSimulationState(s0, t0 + 3400)
+    expect(s1.ticker.length).toBeGreaterThanOrEqual(s0.ticker.length)
+    expect(s1.totalAmbientParticipants).toBeGreaterThanOrEqual(s0.totalAmbientParticipants)
+    for (const ov of Object.values(s1.overlays)) {
+      expect(ov.simMultiplier).toBeLessThanOrEqual(256)
+      expect(ov.simPoolInr).toBeGreaterThanOrEqual(0)
+    }
+  })
+})

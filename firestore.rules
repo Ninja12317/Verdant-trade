@@ -93,6 +93,8 @@ rules_version = '2';
 //   - referralSignups/{uid}: Invited-user status without PII (owner/referrer/admin read, owner create/update, admin delete).
 //   - referralEvents/{eventId}: Commission events (earner/source/admin read, source/admin create, admin update/delete).
 //   - usedReferences/{refKey}: Global duplicate-UTR / duplicate-txHash guard (signed-in get, admin list, owner create, update/delete false).
+//   - bounties/{bountyId}: Bounty Rewards pools & doubling tiers (signed-in read, validated create/update with immutable invariants, admin delete).
+//   - bounties/{bountyId}/entries/{entryId}: Bounty round participation entries (signed-in read, owner/admin create & update with immutable wager fields, admin delete).
 //
 // ===============================================================
 
@@ -815,6 +817,65 @@ service cloud.firestore {
         isValidDateString(data.createdAt);
     }
 
+    function isValidBounty(data, bountyId) {
+      let fields = [
+        'id', 'title', 'kind', 'tierLabel', 'targetAmountInr', 'currentPoolInr',
+        'baseEntryInr', 'multiplier', 'maxCapInr', 'participantCount',
+        'roundNumber', 'status', 'winnerUid', 'winnerName', 'prizeAwardedInr',
+        'startsAt', 'endsAt', 'createdAt', 'updatedAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == bountyId &&
+        isValidStr(data.id, 1, 64) &&
+        isValidStr(data.title, 2, 120) &&
+        data.kind in ['pool', 'doubling'] &&
+        isValidStr(data.tierLabel, 1, 40) &&
+        data.targetAmountInr is number && data.targetAmountInr > 0 && data.targetAmountInr <= 100000000 &&
+        data.currentPoolInr is number && data.currentPoolInr >= 0 && data.currentPoolInr <= 1000000000 &&
+        data.baseEntryInr is number && data.baseEntryInr >= 10 && data.baseEntryInr <= 1000000 &&
+        data.multiplier is number && data.multiplier >= 1 && data.multiplier <= 1000000 &&
+        data.maxCapInr is number && data.maxCapInr >= 10 && data.maxCapInr <= 1000000000 &&
+        data.participantCount is number && data.participantCount >= 0 && data.participantCount <= 10000000 &&
+        data.roundNumber is number && data.roundNumber >= 1 && data.roundNumber <= 10000000 &&
+        data.status in ['active', 'drawing', 'claimable', 'completed'] &&
+        isValidOptionalStr(data.winnerUid, 1, 128) &&
+        isValidOptionalStr(data.winnerName, 1, 120) &&
+        isNonNegNumber(data.prizeAwardedInr) &&
+        isValidDateString(data.startsAt) &&
+        (data.endsAt == null || isValidDateString(data.endsAt)) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidBountyEntry(data, bountyId, entryId) {
+      let fields = [
+        'id', 'bountyId', 'roundNumber', 'userId', 'userName', 'kind',
+        'amountInr', 'amountUsdt', 'currencyPaid', 'multiplierAtJoin',
+        'isDemo', 'status', 'prizeAmountInr', 'claimedAt', 'createdAt', 'updatedAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == entryId &&
+        isValidStr(data.id, 1, 128) &&
+        data.bountyId == bountyId &&
+        isValidStr(data.bountyId, 1, 128) &&
+        data.roundNumber is number && data.roundNumber >= 1 && data.roundNumber <= 10000000 &&
+        isValidStr(data.userId, 1, 128) &&
+        isValidStr(data.userName, 1, 120) &&
+        data.kind in ['pool', 'doubling'] &&
+        data.amountInr is number && data.amountInr >= 10 && data.amountInr <= 100000000 &&
+        data.amountUsdt is number && data.amountUsdt > 0 && data.amountUsdt <= 10000000 &&
+        data.currencyPaid in ['INR', 'USDT'] &&
+        data.multiplierAtJoin is number && data.multiplierAtJoin >= 1 && data.multiplierAtJoin <= 1000000 &&
+        data.isDemo is bool &&
+        data.status in ['joined', 'won', 'claimed', 'settled'] &&
+        isNonNegNumber(data.prizeAmountInr) &&
+        (data.claimedAt == null || isValidDateString(data.claimedAt)) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
     // ===============================================================
     // User Profile & Explicit Per-User Subcollections
     // ===============================================================
@@ -1183,6 +1244,46 @@ service cloud.firestore {
         request.resource.data.uid == request.auth.uid &&
         isValidUsedReference(request.resource.data);
       allow update, delete: if false;
+    }
+
+    match /bounties/{bountyId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() &&
+        isValidBounty(request.resource.data, bountyId) && (
+          isAdmin() ||
+          (request.resource.data.status == 'active' &&
+           request.resource.data.winnerUid == null &&
+           request.resource.data.prizeAwardedInr == 0)
+        );
+      allow update: if isSignedIn() &&
+        isValidBounty(request.resource.data, bountyId) && (
+          isAdmin() ||
+          areImmutableFieldsUnchanged(['id', 'kind', 'baseEntryInr', 'createdAt'])
+        );
+      allow delete: if isAdmin();
+
+      match /entries/{entryId} {
+        allow read: if isSignedIn();
+        allow create: if isSignedIn() &&
+          isValidBountyEntry(request.resource.data, bountyId, entryId) && (
+            isAdmin() ||
+            (request.resource.data.userId == request.auth.uid &&
+             request.resource.data.status == 'joined' &&
+             request.resource.data.prizeAmountInr == 0 &&
+             request.resource.data.claimedAt == null)
+          );
+        allow update: if isSignedIn() &&
+          isValidBountyEntry(request.resource.data, bountyId, entryId) && (
+            isAdmin() ||
+            (resource.data.userId == request.auth.uid &&
+             areImmutableFieldsUnchanged([
+               'id', 'bountyId', 'roundNumber', 'userId', 'kind',
+               'amountInr', 'amountUsdt', 'currencyPaid', 'isDemo', 'createdAt'
+             ]) &&
+             (resource.data.status != 'claimed' || request.resource.data.status == 'claimed'))
+          );
+        allow delete: if isAdmin();
+      }
     }
 
     // ===============================================================

@@ -600,14 +600,33 @@ function Admin({ me }: { me: NonNullable<ReturnType<typeof Route.useRouteContext
                   hint={
                     k === 'inr_withdraw_min'
                       ? 'Minimum ₹1,000 enforced'
-                      : k.includes('second_deposit')
-                        ? '2nd Deposit Boost tier setting'
-                        : typeof admin.settings[k] === 'object'
-                          ? 'JSON'
-                          : undefined
+                      : k === 'bounties_simulation_enabled'
+                        ? 'Ambient simulated bounty feed (true = enabled, false = disabled)'
+                        : k === 'bounties_min_entry_inr'
+                          ? 'Minimum bounty entry floor (₹10)'
+                          : k.includes('second_deposit')
+                            ? '2nd Deposit Boost tier setting'
+                            : typeof admin.settings[k] === 'object'
+                              ? 'JSON'
+                              : undefined
                   }
                 >
-                  <input className="input num text-xs" value={v} onChange={(e) => setSv({ ...sv, [k]: e.target.value })} />
+                  {k === 'bounties_simulation_enabled' ? (
+                    <select
+                      className="input h-9 text-xs"
+                      value={v === 'false' ? 'false' : 'true'}
+                      onChange={(e) => {
+                        const next = e.target.value
+                        setSv({ ...sv, [k]: next })
+                        void act('settings.update', undefined, { [k]: next === 'true' })
+                      }}
+                    >
+                      <option value="true">Enabled (true) — live ambient bounty activity</option>
+                      <option value="false">Disabled (false) — real Firestore rounds only</option>
+                    </select>
+                  ) : (
+                    <input className="input num text-xs" value={v} onChange={(e) => setSv({ ...sv, [k]: e.target.value })} />
+                  )}
                 </Field>
               ))}
             </div>

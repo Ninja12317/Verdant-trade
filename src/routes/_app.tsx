@@ -8,6 +8,7 @@ const TITLES: Record<string, string> = {
   '/withdraw': 'Withdraw USDT',
   '/history': 'Transaction ledger',
   '/bots': 'Automated strategies',
+  '/bounties': 'Bounty Rewards',
   '/my-nfts': 'My collection',
   '/rewards': 'Rewards & membership',
   '/referral': 'Referral center',

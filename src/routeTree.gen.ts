@@ -13,6 +13,7 @@ import { Route as AppRouteImport } from './routes/_app'
 import { Route as PublicRouteImport } from './routes/_public'
 import { Route as AdminRouteImport } from './routes/admin'
 import { Route as AppBotsRouteImport } from './routes/_app.bots'
+import { Route as AppBountiesRouteImport } from './routes/_app.bounties'
 import { Route as AppDashboardRouteImport } from './routes/_app.dashboard'
 import { Route as AppDepositRouteImport } from './routes/_app.deposit'
 import { Route as AppHistoryRouteImport } from './routes/_app.history'
@@ -51,6 +52,11 @@ const AdminRoute = AdminRouteImport.update({
 const AppBotsRoute = AppBotsRouteImport.update({
   id: '/bots',
   path: '/bots',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppBountiesRoute = AppBountiesRouteImport.update({
+  id: '/bounties',
+  path: '/bounties',
   getParentRoute: () => AppRoute,
 } as any)
 const AppDashboardRoute = AppDashboardRouteImport.update({
@@ -163,6 +169,7 @@ export interface FileRoutesByFullPath {
   '/': typeof PublicIndexRoute
   '/admin': typeof AdminRoute
   '/bots': typeof AppBotsRoute
+  '/bounties': typeof AppBountiesRoute
   '/dashboard': typeof AppDashboardRoute
   '/deposit': typeof AppDepositRoute
   '/history': typeof AppHistoryRoute
@@ -188,6 +195,7 @@ export interface FileRoutesByTo {
   '/': typeof PublicIndexRoute
   '/admin': typeof AdminRoute
   '/bots': typeof AppBotsRoute
+  '/bounties': typeof AppBountiesRoute
   '/dashboard': typeof AppDashboardRoute
   '/deposit': typeof AppDepositRoute
   '/history': typeof AppHistoryRoute
@@ -215,6 +223,7 @@ export interface FileRoutesById {
   '/_public': typeof PublicRouteWithChildren
   '/admin': typeof AdminRoute
   '/_app/bots': typeof AppBotsRoute
+  '/_app/bounties': typeof AppBountiesRoute
   '/_app/dashboard': typeof AppDashboardRoute
   '/_app/deposit': typeof AppDepositRoute
   '/_app/history': typeof AppHistoryRoute
@@ -243,6 +252,7 @@ export interface FileRouteTypes {
     | '/'
     | '/admin'
     | '/bots'
+    | '/bounties'
     | '/dashboard'
     | '/deposit'
     | '/history'
@@ -268,6 +278,7 @@ export interface FileRouteTypes {
     | '/'
     | '/admin'
     | '/bots'
+    | '/bounties'
     | '/dashboard'
     | '/deposit'
     | '/history'
@@ -294,6 +305,7 @@ export interface FileRouteTypes {
     | '/_public'
     | '/admin'
     | '/_app/bots'
+    | '/_app/bounties'
     | '/_app/dashboard'
     | '/_app/deposit'
     | '/_app/history'
@@ -352,6 +364,13 @@ declare module '@tanstack/react-router' {
       path: '/bots'
       fullPath: '/bots'
       preLoaderRoute: typeof AppBotsRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/bounties': {
+      id: '/_app/bounties'
+      path: '/bounties'
+      fullPath: '/bounties'
+      preLoaderRoute: typeof AppBountiesRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/dashboard': {
@@ -506,6 +525,7 @@ declare module '@tanstack/react-router' {
 
 interface AppRouteChildren {
   AppBotsRoute: typeof AppBotsRoute
+  AppBountiesRoute: typeof AppBountiesRoute
   AppDashboardRoute: typeof AppDashboardRoute
   AppDepositRoute: typeof AppDepositRoute
   AppHistoryRoute: typeof AppHistoryRoute
@@ -521,6 +541,7 @@ interface AppRouteChildren {
 
 const AppRouteChildren: AppRouteChildren = {
   AppBotsRoute: AppBotsRoute,
+  AppBountiesRoute: AppBountiesRoute,
   AppDashboardRoute: AppDashboardRoute,
   AppDepositRoute: AppDepositRoute,
   AppHistoryRoute: AppHistoryRoute,

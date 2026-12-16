@@ -33,6 +33,8 @@ export const DEFAULT_SETTINGS: Record<string, unknown> = {
   inr_second_deposit_bonus_max: 10000,
   inr_second_deposit_gift: 250,
   second_deposit_profit_boost_pct: 15,
+  bounties_simulation_enabled: true,
+  bounties_min_entry_inr: 10,
   convert_fee_pct: 1,
   convert_min_inr: 100,
   convert_min_usdt: 5,

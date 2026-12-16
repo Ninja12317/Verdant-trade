@@ -9,6 +9,7 @@ export const ALLOWED_AI_ROUTES = [
   '/trade',
   '/markets',
   '/bots',
+  '/bounties',
   '/nft',
   '/my-nfts',
   '/rewards',
