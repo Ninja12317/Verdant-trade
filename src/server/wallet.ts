@@ -7,7 +7,11 @@ export const submitDepositHash = ({ data }: { data: { id: string | number; txHas
   ops.submitDepositHash(data)
 
 export const getWithdrawInfo = () => ops.getWithdrawInfo()
-export const requestWithdrawCode = () => ops.requestWithdrawCode()
+export const requestWithdrawCode = (preview?: {
+  amountLabel?: string
+  currency?: string
+  destination?: string
+}) => ops.requestWithdrawCode(preview)
 export const createWithdrawal = ({
   data,
 }: {

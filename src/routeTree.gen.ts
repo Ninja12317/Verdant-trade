@@ -33,6 +33,7 @@ import { Route as PublicMarketsRouteImport } from './routes/_public.markets'
 import { Route as PublicNftRouteImport } from './routes/_public.nft'
 import { Route as PublicRegisterRouteImport } from './routes/_public.register'
 import { Route as PublicTradeRouteImport } from './routes/_public.trade'
+import { Route as ApiSendWithdrawalOtpRouteImport } from './routes/api.send-withdrawal-otp'
 import { Route as ApiVerdantAiRouteImport } from './routes/api.verdant-ai'
 import { Route as PublicNftIdRouteImport } from './routes/_public.nft.$id'
 
@@ -154,6 +155,11 @@ const PublicTradeRoute = PublicTradeRouteImport.update({
   path: '/trade',
   getParentRoute: () => PublicRoute,
 } as any)
+const ApiSendWithdrawalOtpRoute = ApiSendWithdrawalOtpRouteImport.update({
+  id: '/api/send-withdrawal-otp',
+  path: '/api/send-withdrawal-otp',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiVerdantAiRoute = ApiVerdantAiRouteImport.update({
   id: '/api/verdant-ai',
   path: '/api/verdant-ai',
@@ -188,6 +194,7 @@ export interface FileRoutesByFullPath {
   '/nft': typeof PublicNftRouteWithChildren
   '/register': typeof PublicRegisterRoute
   '/trade': typeof PublicTradeRoute
+  '/api/send-withdrawal-otp': typeof ApiSendWithdrawalOtpRoute
   '/api/verdant-ai': typeof ApiVerdantAiRoute
   '/nft/$id': typeof PublicNftIdRoute
 }
@@ -214,6 +221,7 @@ export interface FileRoutesByTo {
   '/nft': typeof PublicNftRouteWithChildren
   '/register': typeof PublicRegisterRoute
   '/trade': typeof PublicTradeRoute
+  '/api/send-withdrawal-otp': typeof ApiSendWithdrawalOtpRoute
   '/api/verdant-ai': typeof ApiVerdantAiRoute
   '/nft/$id': typeof PublicNftIdRoute
 }
@@ -242,6 +250,7 @@ export interface FileRoutesById {
   '/_public/nft': typeof PublicNftRouteWithChildren
   '/_public/register': typeof PublicRegisterRoute
   '/_public/trade': typeof PublicTradeRoute
+  '/api/send-withdrawal-otp': typeof ApiSendWithdrawalOtpRoute
   '/api/verdant-ai': typeof ApiVerdantAiRoute
   '/_public/': typeof PublicIndexRoute
   '/_public/nft/$id': typeof PublicNftIdRoute
@@ -271,6 +280,7 @@ export interface FileRouteTypes {
     | '/nft'
     | '/register'
     | '/trade'
+    | '/api/send-withdrawal-otp'
     | '/api/verdant-ai'
     | '/nft/$id'
   fileRoutesByTo: FileRoutesByTo
@@ -297,6 +307,7 @@ export interface FileRouteTypes {
     | '/nft'
     | '/register'
     | '/trade'
+    | '/api/send-withdrawal-otp'
     | '/api/verdant-ai'
     | '/nft/$id'
   id:
@@ -324,6 +335,7 @@ export interface FileRouteTypes {
     | '/_public/nft'
     | '/_public/register'
     | '/_public/trade'
+    | '/api/send-withdrawal-otp'
     | '/api/verdant-ai'
     | '/_public/'
     | '/_public/nft/$id'
@@ -333,6 +345,7 @@ export interface RootRouteChildren {
   AppRoute: typeof AppRouteWithChildren
   PublicRoute: typeof PublicRouteWithChildren
   AdminRoute: typeof AdminRoute
+  ApiSendWithdrawalOtpRoute: typeof ApiSendWithdrawalOtpRoute
   ApiVerdantAiRoute: typeof ApiVerdantAiRoute
 }
 
@@ -506,6 +519,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PublicTradeRouteImport
       parentRoute: typeof PublicRoute
     }
+    '/api/send-withdrawal-otp': {
+      id: '/api/send-withdrawal-otp'
+      path: '/api/send-withdrawal-otp'
+      fullPath: '/api/send-withdrawal-otp'
+      preLoaderRoute: typeof ApiSendWithdrawalOtpRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/verdant-ai': {
       id: '/api/verdant-ai'
       path: '/api/verdant-ai'
@@ -598,6 +618,7 @@ const rootRouteChildren: RootRouteChildren = {
   AppRoute: AppRouteWithChildren,
   PublicRoute: PublicRouteWithChildren,
   AdminRoute: AdminRoute,
+  ApiSendWithdrawalOtpRoute: ApiSendWithdrawalOtpRoute,
   ApiVerdantAiRoute: ApiVerdantAiRoute,
 }
 export const routeTree = rootRouteImport

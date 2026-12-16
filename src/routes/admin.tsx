@@ -160,7 +160,7 @@ function Admin({ me }: { me: NonNullable<ReturnType<typeof Route.useRouteContext
 
         {tab === 'overview' && (
           <>
-            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <div className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
               <Stat accent="em" label="Registered users" value={o.users.total} sub={`${o.users.verified} KYC verified · ${o.users.active} active 7d · ${o.users.demo} demo`} />
               <Stat label="Total deposits (real)" value={`${fmt(o.deposits)} USDT`} sub={`${fmtInr(o.depositsInr, 2)} in rupees (separate balance)`} />
               <Stat label="Total withdrawals (real)" value={`${fmt(o.withdrawals)} USDT`} sub={`${fmtInr(o.withdrawalsInr, 2)} paid out in rupees`} />

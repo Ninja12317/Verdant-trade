@@ -253,36 +253,42 @@ describe('Bounty Rewards domain logic & ambient simulation', () => {
     expect(usdtToInrEntry(usdt, 92.16)).toBeCloseTo(10, 1)
   })
 
-  it('enforces all 4 live eligibility checks with Demo Preview support on KYC', () => {
+  it('enforces all 4 legitimate bounty criteria without 2FA or KYC gates', () => {
     const blocked = evaluateBountyEligibility({
-      user: { emailVerified: false, kycStatus: 'none', twoFactorEnabled: false },
+      user: { emailVerified: false, demoBalance: 0 },
       isDemo: false,
-      tradesCount: 0,
-      botsCount: 0,
-      confirmedDepositsCount: 0,
+      inrRate: 92.16,
+      confirmedInrDeposits: [{ amountInr: 300, status: 'confirmed' }],
+      confirmedCryptoDeposits: [],
+      trades: [{ price: 5, qty: 1, isDemo: false }],
+      activeRealReferralsCount: 0,
     })
     expect(blocked.completedCount).toBe(0)
     expect(blocked.allMet).toBe(false)
 
     const liveEligible = evaluateBountyEligibility({
-      user: { emailVerified: true, kycStatus: 'approved', twoFactorEnabled: true },
+      user: { emailVerified: true, demoBalance: 0 },
       isDemo: false,
-      tradesCount: 1,
-      botsCount: 0,
-      confirmedDepositsCount: 0,
+      inrRate: 92.16,
+      confirmedInrDeposits: [{ amountInr: 500, status: 'confirmed' }],
+      confirmedCryptoDeposits: [],
+      trades: [{ price: 10, qty: 1.5, isDemo: false }],
+      activeRealReferralsCount: 1,
     })
     expect(liveEligible.completedCount).toBe(4)
     expect(liveEligible.allMet).toBe(true)
 
-    const demoPreview = evaluateBountyEligibility({
-      user: { emailVerified: true, kycStatus: 'none', twoFactorEnabled: true },
+    const demoEligible = evaluateBountyEligibility({
+      user: { emailVerified: true, demoBalance: 10000 },
       isDemo: true,
-      tradesCount: 0,
-      botsCount: 1,
-      confirmedDepositsCount: 0,
+      inrRate: 92.16,
+      confirmedInrDeposits: [],
+      confirmedCryptoDeposits: [],
+      trades: [{ price: 20, qty: 1, isDemo: true }],
+      activeRealReferralsCount: 0,
     })
-    expect(demoPreview.allMet).toBe(true)
-    expect(demoPreview.criteria.find((c) => c.key === 'kyc')?.demoPreview).toBe(true)
+    expect(demoEligible.completedCount).toBe(4)
+    expect(demoEligible.allMet).toBe(true)
   })
 
   it('caps 2x doubling claimable shares cleanly while guaranteeing at least 2x entry up to cap', () => {
@@ -303,6 +309,50 @@ describe('Bounty Rewards domain logic & ambient simulation', () => {
     for (const ov of Object.values(s1.overlays)) {
       expect(ov.simMultiplier).toBeLessThanOrEqual(256)
       expect(ov.simPoolInr).toBeGreaterThanOrEqual(0)
+    }
+  })
+})
+
+import { compute24hWithdrawalQuota, computeOtpCooldownRemainingSec } from './withdraw-limits'
+import { randomCode } from './firestore-core'
+
+describe('24-hour withdrawal limits and OTP cooldown', () => {
+  it('limits total withdrawals across INR and Crypto to 2 per rolling 24 hours', () => {
+    const now = Date.parse('2026-12-16T12:00:00Z')
+    const oneHrAgo = new Date(now - 3600_000).toISOString()
+    const twoHrsAgo = new Date(now - 2 * 3600_000).toISOString()
+    const old26h = new Date(now - 26 * 3600_000).toISOString()
+
+    const q1 = compute24hWithdrawalQuota(
+      [{ status: 'completed', createdAt: oneHrAgo }],
+      [{ status: 'rejected', createdAt: twoHrsAgo }, { status: 'completed', createdAt: old26h }],
+      now,
+    )
+    expect(q1.used).toBe(1)
+    expect(q1.remaining).toBe(1)
+
+    const q2 = compute24hWithdrawalQuota(
+      [{ status: 'completed', createdAt: oneHrAgo }],
+      [{ status: 'pending', createdAt: twoHrsAgo }],
+      now,
+    )
+    expect(q2.used).toBe(2)
+    expect(q2.remaining).toBe(0)
+    expect(q2.resetLabel).toBeTruthy()
+  })
+
+  it('enforces a 60-second resend cooldown and generates 6-digit codes in 100000-999999', () => {
+    const now = Date.parse('2026-12-16T12:00:00Z')
+    const twentySecAgo = new Date(now - 20_000).toISOString()
+    const seventySecAgo = new Date(now - 70_000).toISOString()
+
+    expect(computeOtpCooldownRemainingSec([{ kind: 'withdrawal', createdAt: twentySecAgo }], 'withdrawal', now)).toBe(40)
+    expect(computeOtpCooldownRemainingSec([{ kind: 'withdrawal', createdAt: seventySecAgo }], 'withdrawal', now)).toBe(0)
+
+    for (let i = 0; i < 20; i++) {
+      const code = Number(randomCode(6))
+      expect(code).toBeGreaterThanOrEqual(100000)
+      expect(code).toBeLessThanOrEqual(999999)
     }
   })
 })

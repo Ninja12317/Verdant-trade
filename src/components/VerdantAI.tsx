@@ -517,10 +517,10 @@ export function VerdantAIProvider({ children }: { children: ReactNode }) {
               type="button"
               onClick={open}
               aria-label="Open Verdant AI"
-              className="glass fixed bottom-4 right-4 z-40 flex h-10 items-center gap-2 rounded-full border border-ink-700 px-3.5 text-xs font-medium text-ink-100 shadow-lg transition hover:border-em-500/60 hover:text-em-300 sm:bottom-5 sm:right-5"
+              className="glass fixed bottom-4 right-4 z-40 flex h-11 w-11 items-center justify-center gap-2 rounded-full border border-em-500/40 text-xs font-medium text-ink-100 shadow-xl transition hover:border-em-500/70 hover:text-em-300 sm:bottom-5 sm:right-5 sm:h-10 sm:w-auto sm:border-ink-700 sm:px-3.5"
             >
-              <Sparkles size={14} className="text-em-400" />
-              <span>Verdant AI</span>
+              <Sparkles size={16} className="text-em-400 sm:h-[14px] sm:w-[14px]" />
+              <span className="hidden sm:inline">Verdant AI</span>
               <kbd className="hidden rounded border border-ink-700 bg-ink-900 px-1.5 py-0.5 text-[10px] text-ink-400 sm:inline">
                 ⌘K
               </kbd>

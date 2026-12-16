@@ -61,7 +61,7 @@ function WalletPage() {
       <span className="text-xs text-ink-400">Live balances update instantaneously · Display currency</span>
       <CurrencySwitcher />
     </div>
-    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+    <div className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
       <Stat accent="em" label="Available USDT" value={cur.format(p.available, 'USDT')} sub={`${fmt(p.available)} USDT${p.locked > 0 ? ` · ${fmt(p.locked)} locked` : ''}`} />
       <Stat accent="gold" label="Available INR" value={cur.format(p.availableInr, 'INR')} sub={`${fmtInr(p.availableInr, 2)}${p.lockedInr > 0 ? ` · ${fmtInr(p.lockedInr, 2)} locked` : ''}`} />
       <Stat label={`In positions & bots (${cur.currency})`} value={cur.format(p.invested, 'USDT')} />

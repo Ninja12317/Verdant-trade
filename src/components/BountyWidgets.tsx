@@ -150,8 +150,8 @@ export const HeroStatsStrip = memo(function HeroStatsStrip({
   const usdtWin = inrToUsdtEntry(userWinningsInr, cur.inrRate)
 
   return (
-    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-      <div className="card relative overflow-hidden p-4">
+    <div className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
+      <div className="card relative overflow-hidden p-3.5 sm:p-4">
         <span className="absolute left-0 top-3 bottom-3 w-0.5 rounded-full bg-em-500" />
         <div className="flex items-center justify-between text-xs text-ink-400">
           <span>Total active prize pool</span>
@@ -302,45 +302,55 @@ export const EligibilityGateBanner = memo(function EligibilityGateBanner({
         </div>
       </div>
 
-      <div className="mt-3.5 grid gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="mt-3.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
         {eligibility.criteria.map((c) => (
           <div
             key={c.key}
             className={cx(
-              'flex items-start justify-between gap-2.5 rounded-xl border p-3 text-xs transition',
+              'flex flex-col justify-between gap-2.5 rounded-xl border p-3 text-xs transition',
               c.met
                 ? 'border-em-500/30 bg-em-900/20'
                 : 'border-ink-700 bg-ink-900/70',
             )}
           >
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 font-medium text-ink-100">
-                {c.met ? (
-                  <CheckCircle2 size={14} className="shrink-0 text-em-400" />
-                ) : (
-                  <Zap size={14} className="shrink-0 text-gold-400" />
-                )}
-                <span className="truncate">{c.label}</span>
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 font-medium text-ink-100">
+                  {c.met ? (
+                    <CheckCircle2 size={14} className="shrink-0 text-em-400" />
+                  ) : (
+                    <Zap size={14} className="shrink-0 text-gold-400" />
+                  )}
+                  <span className="truncate">{c.label}</span>
+                </div>
+                <div className="mt-1 text-[11px] leading-snug text-ink-400">{c.description}</div>
               </div>
-              <div className="mt-1 text-[11px] leading-snug text-ink-400">{c.description}</div>
-              {c.demoPreview && (
-                <span className="mt-1.5 inline-flex pill bg-gold-900 text-gold-300 text-[10px]">
-                  Demo Preview
-                </span>
+              {!c.met && (
+                <Link
+                  to={c.actionTo}
+                  search={{}}
+                  className="btn btn-gold btn-sm h-7 shrink-0 px-2.5 text-[11px]"
+                >
+                  {c.actionLabel}
+                </Link>
               )}
             </div>
-            {(!c.strictMet || !c.met) && (
-              <Link
-                to={c.actionTo}
-                search={{}}
-                className={cx(
-                  'btn btn-sm shrink-0 h-7 px-2.5 text-[11px]',
-                  c.met ? 'btn-ghost' : 'btn-gold',
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className={cx('num font-medium', c.met ? 'text-em-300' : 'text-ink-300')}>
+                  {c.progressText}
+                </span>
+                {c.demoPreview && (
+                  <span className="pill bg-gold-900 text-gold-300 text-[10px]">Demo Preview</span>
                 )}
-              >
-                {c.actionLabel}
-              </Link>
-            )}
+              </div>
+              <div className="h-1.5 overflow-hidden rounded-full bg-ink-800">
+                <div
+                  className={cx('h-full rounded-full transition-all duration-300', c.met ? 'bg-em-500' : 'bg-gold-400')}
+                  style={{ width: `${Math.max(4, c.progressPct)}%` }}
+                />
+              </div>
+            </div>
           </div>
         ))}
       </div>

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { collection, doc, limit, onSnapshot, orderBy, query } from 'firebase/firestore'
+import { collection, doc, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore'
 import { db } from './firebase'
 import { useAuth } from './auth'
 import { DEFAULT_SETTINGS } from './catalog'
@@ -62,6 +62,7 @@ export type WorkspaceContextValue = {
   unread: number
   confirmedDepositsCount: number
   hasSecondDepositBoost: boolean
+  activeRealReferralsCount: number
   ready: boolean
   tradingMode: TradingMode
   isDemo: boolean
@@ -92,6 +93,7 @@ const DEFAULT_CONTEXT: WorkspaceContextValue = {
   unread: 0,
   confirmedDepositsCount: 0,
   hasSecondDepositBoost: false,
+  activeRealReferralsCount: 0,
   ready: false,
   tradingMode: 'demo',
   isDemo: true,
@@ -132,6 +134,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [transactions, setTransactions] = useState<TransactionDoc[]>([])
   const [rewards, setRewards] = useState<RewardDoc[]>([])
   const [notifications, setNotifications] = useState<NotificationDoc[]>([])
+  const [activeRealReferralsCount, setActiveRealReferralsCount] = useState(0)
   const [unread, setUnread] = useState<number>(profile?.unread ?? 0)
   const [ready, setReady] = useState(false)
   const [tradingMode, setTradingModeState] = useState<TradingMode>(() =>
@@ -192,6 +195,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setTransactions([])
       setRewards([])
       setNotifications([])
+      setActiveRealReferralsCount(0)
       setUnread(0)
       setReady(false)
       return
@@ -346,6 +350,23 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       () => {},
     )
 
+    const unsubReferrals = onSnapshot(
+      query(collection(db, 'referralSignups'), where('referredBy', '==', uid), limit(100)),
+      (snap) => {
+        if (cancelled) return
+        const thirtyDaysAgo = new Date(Date.now() - 30 * 864e5).toISOString()
+        let activeCount = 0
+        snap.docs.forEach((d) => {
+          const r = d.data() as { isDemo?: boolean; lastLoginAt?: string; createdAt?: string }
+          if (!r.isDemo && (r.lastLoginAt ?? r.createdAt ?? '') >= thirtyDaysAgo) {
+            activeCount += 1
+          }
+        })
+        setActiveRealReferralsCount(activeCount)
+      },
+      () => {},
+    )
+
     return () => {
       cancelled = true
       setUserDocStreamActive(uid, false)
@@ -361,6 +382,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       unsubTransactions()
       unsubRewards()
       unsubNotifications()
+      unsubReferrals()
     }
   }, [uid, firebaseUser])
 
@@ -403,6 +425,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       unread,
       confirmedDepositsCount,
       hasSecondDepositBoost,
+      activeRealReferralsCount,
       ready,
       tradingMode,
       isDemo: isDemoMode(tradingMode),
@@ -427,6 +450,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       unread,
       confirmedDepositsCount,
       hasSecondDepositBoost,
+      activeRealReferralsCount,
       ready,
       tradingMode,
       setTradingMode,

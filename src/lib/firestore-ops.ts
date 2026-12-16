@@ -13,7 +13,7 @@ import {
   writeBatch,
 } from 'firebase/firestore'
 import { z } from 'zod'
-import { db } from './firebase'
+import { auth, db } from './firebase'
 import {
   DEFAULT_CAMPAIGNS,
   DEFAULT_NFT_COLLECTIONS,
@@ -55,6 +55,7 @@ import {
 } from './firestore-core'
 import { convertQuote } from './convert'
 import { isValidAccountNumber, isValidAddress, isValidIfsc, isValidUpi, isValidUtr, INR_METHODS } from './validate'
+import { compute24hWithdrawalQuota, computeOtpCooldownRemainingSec, DAILY_COUNT_LIMIT_ERROR } from './withdraw-limits'
 import { verifyTotp } from './totp'
 import { getLiveInrRate, getLiveTickers } from '../server/market'
 import {
@@ -1186,11 +1187,82 @@ export async function getWithdrawInfo() {
   )
 }
 
-export async function requestWithdrawCode() {
+export async function requestWithdrawCode(preview?: {
+  amountLabel?: string
+  currency?: string
+  destination?: string
+}): Promise<{
+  sent: boolean
+  fallback: boolean
+  maskedEmail?: string
+  devCode?: string
+  cooldownSec: number
+}> {
   const u = await requireActiveUser()
-  const code = await issueToken(u.uid, 'withdraw_2fa', 10)
-  await notify(u.uid, 'security', 'Withdrawal confirmation code', `Your withdrawal code is ${code}. Never share it.`)
-  return { devCode: code }
+  const existingSnap = await getDocs(
+    query(collection(db, 'users', u.uid, 'authTokens'), where('kind', '==', 'withdrawal')),
+  ).catch(() => null)
+  if (existingSnap) {
+    const cooldown = computeOtpCooldownRemainingSec(
+      existingSnap.docs.map((d) => d.data() as { kind?: string; createdAt?: string }),
+      'withdrawal',
+    )
+    if (cooldown > 0) {
+      fail(`Please wait ${cooldown} seconds before requesting another verification code.`)
+    }
+  }
+
+  const code = await issueToken(u.uid, 'withdrawal', 10)
+  const idToken = await auth.currentUser?.getIdToken().catch(() => null)
+
+  let sent = false
+  let maskedEmail = u.email
+
+  if (typeof window !== 'undefined' && idToken) {
+    try {
+      const res = await fetch('/api/send-withdrawal-otp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          code,
+          amountLabel: preview?.amountLabel,
+          currency: preview?.currency,
+          destination: preview?.destination,
+        }),
+      })
+      if (res.ok) {
+        const payload = (await res.json()) as {
+          sent?: boolean
+          maskedEmail?: string
+        }
+        sent = Boolean(payload.sent)
+        if (payload.maskedEmail) maskedEmail = payload.maskedEmail
+      }
+    } catch {
+      sent = false
+    }
+  }
+
+  if (sent) {
+    await notify(
+      u.uid,
+      'security',
+      'Withdrawal verification code sent',
+      `A 6-digit verification code was sent to ${maskedEmail}. It expires in 10 minutes.`,
+    )
+    return { sent: true, fallback: false, maskedEmail, cooldownSec: 60 }
+  }
+
+  await notify(
+    u.uid,
+    'security',
+    'Withdrawal confirmation code',
+    `Your 6-digit withdrawal code is ${code}. Expires in 10 minutes. Never share it.`,
+  )
+  return { sent: false, fallback: true, maskedEmail, devCode: code, cooldownSec: 60 }
 }
 
 export async function createWithdrawal(data: {
@@ -1207,10 +1279,11 @@ export async function createWithdrawal(data: {
   if (!u.emailVerified) fail('Verify your email first')
   if (u.kycStatus !== 'approved') fail('KYC verification is required for withdrawals')
   if (!isValidAddress(parsed.network, parsed.address)) fail(`That is not a valid ${parsed.network} address`)
-  const ok = u.twoFactorEnabled
-    ? verifyTotp(u.twoFactorSecret!, parsed.code)
-    : await consumeToken(u.uid, 'withdraw_2fa', parsed.code)
-  if (!ok) fail('Invalid confirmation code')
+  const tokenOk =
+    (await consumeToken(u.uid, 'withdrawal', parsed.code)) ||
+    (await consumeToken(u.uid, 'withdraw_2fa', parsed.code))
+  const ok = tokenOk || (u.twoFactorEnabled && verifyTotp(u.twoFactorSecret!, parsed.code))
+  if (!ok) fail('Invalid or expired verification code')
 
   const min = await getSetting<number>('withdraw_min')
   if (parsed.amount < min) fail(`Minimum withdrawal is ${min} USDT`)
@@ -1219,7 +1292,16 @@ export async function createWithdrawal(data: {
   const limit = await getSetting<number>('withdraw_daily_limit')
   const reviewAbove = await getSetting<number>('withdraw_auto_review_above')
 
-  const snap = await getDocs(collection(db, 'users', u.uid, 'withdrawals'))
+  const [snap, inrSnap] = await Promise.all([
+    getDocs(collection(db, 'users', u.uid, 'withdrawals')),
+    getDocs(collection(db, 'users', u.uid, 'inrWithdrawals')),
+  ])
+  const quota = compute24hWithdrawalQuota(
+    snap.docs.map((d) => d.data() as WithdrawalDoc),
+    inrSnap.docs.map((d) => d.data() as InrWithdrawalDoc),
+  )
+  if (quota.remaining <= 0) fail(DAILY_COUNT_LIMIT_ERROR)
+
   const since = new Date(Date.now() - 864e5).toISOString()
   const usedToday = snap.docs
     .map((d) => d.data() as WithdrawalDoc)
@@ -1492,10 +1574,11 @@ export async function createInrWithdrawal(data: {
     payout = { holder: parsed.holder, account: parsed.account, ifsc: parsed.ifsc, bank: parsed.bank }
   }
 
-  const ok = u.twoFactorEnabled
-    ? verifyTotp(u.twoFactorSecret!, parsed.code)
-    : await consumeToken(u.uid, 'withdraw_2fa', parsed.code)
-  if (!ok) fail('Invalid confirmation code')
+  const tokenOk =
+    (await consumeToken(u.uid, 'withdrawal', parsed.code)) ||
+    (await consumeToken(u.uid, 'withdraw_2fa', parsed.code))
+  const ok = tokenOk || (u.twoFactorEnabled && verifyTotp(u.twoFactorSecret!, parsed.code))
+  if (!ok) fail('Invalid or expired verification code')
 
   const min = normalizeMinInrWithdrawal(await getSetting<number>('inr_withdraw_min'))
   if (parsed.amountInr < min) {
@@ -1505,7 +1588,16 @@ export async function createInrWithdrawal(data: {
   const limit = await getSetting<number>('inr_withdraw_daily_limit')
   const reviewAbove = await getSetting<number>('withdraw_auto_review_above')
 
-  const snap = await getDocs(collection(db, 'users', u.uid, 'inrWithdrawals'))
+  const [snap, cryptoWdSnap] = await Promise.all([
+    getDocs(collection(db, 'users', u.uid, 'inrWithdrawals')),
+    getDocs(collection(db, 'users', u.uid, 'withdrawals')),
+  ])
+  const quota = compute24hWithdrawalQuota(
+    cryptoWdSnap.docs.map((d) => d.data() as WithdrawalDoc),
+    snap.docs.map((d) => d.data() as InrWithdrawalDoc),
+  )
+  if (quota.remaining <= 0) fail(DAILY_COUNT_LIMIT_ERROR)
+
   const since = new Date(Date.now() - 864e5).toISOString()
   const usedToday = snap.docs
     .map((d) => d.data() as InrWithdrawalDoc)

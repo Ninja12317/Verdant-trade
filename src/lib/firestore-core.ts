@@ -105,6 +105,9 @@ export function randomHex(bytes = 5): string {
 export const randomCode = (len = 6) => {
   const arr = new Uint32Array(1)
   crypto.getRandomValues(arr)
+  if (len === 6) {
+    return String(100000 + (arr[0] % 900000))
+  }
   return String(arr[0] % 10 ** len).padStart(len, '0')
 }
 

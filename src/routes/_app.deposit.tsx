@@ -274,7 +274,7 @@ function InrDeposit({ d }: { d: InrInfo }) {
               </span>
             }
           >
-            <div className="grid gap-2 sm:grid-cols-2">
+            <div className="grid grid-cols-2 gap-2">
               <button
                 onClick={() => setMethod('upi')}
                 className={cx(
@@ -380,7 +380,7 @@ function InrDeposit({ d }: { d: InrInfo }) {
           >
             <div className="grid gap-5 sm:grid-cols-[200px_1fr]">
               {cur.method === 'upi' ? (
-                <div className="grid h-[200px] w-[200px] place-items-center rounded-xl border border-ink-700 bg-ink-900">
+                <div className="mx-auto grid h-[200px] w-[200px] place-items-center rounded-xl border border-ink-700 bg-ink-900 sm:mx-0">
                   {qr ? <img src={qr} alt="UPI payment QR" className="rounded-lg" /> : <span className="text-xs text-ink-500">QR</span>}
                 </div>
               ) : (

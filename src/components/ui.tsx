@@ -22,7 +22,7 @@ export function Card({ title, right, children, className, pad = true }: { title?
   return <section className={cx('card', pad && 'p-5', className)}>{(title || right) && <header className={cx('flex items-center justify-between gap-3', pad ? 'mb-4' : 'p-5 pb-3')}><h3 className="text-sm font-semibold text-ink-200">{title}</h3>{right}</header>}{children}</section>
 }
 export function Stat({ label, value, sub, accent, className }: { label: string; value: ReactNode; sub?: ReactNode; accent?: 'em' | 'gold'; className?: string }) {
-  return <div className={cx('card p-4 relative overflow-hidden', className)}>{accent && <span className={cx('absolute left-0 top-3 bottom-3 w-0.5 rounded-full', accent === 'em' ? 'bg-em-500' : 'bg-gold-400')} />}<div className="text-xs text-ink-400">{label}</div><div className="num mt-1.5 text-xl font-medium text-ink-100">{value}</div>{sub && <div className="mt-1 text-xs text-ink-400">{sub}</div>}</div>
+  return <div className={cx('card p-3.5 sm:p-4 relative overflow-hidden', className)}>{accent && <span className={cx('absolute left-0 top-3 bottom-3 w-0.5 rounded-full', accent === 'em' ? 'bg-em-500' : 'bg-gold-400')} />}<div className="text-[11px] sm:text-xs text-ink-400">{label}</div><div className="num mt-1 text-lg sm:text-xl font-medium text-ink-100">{value}</div>{sub && <div className="mt-1 text-[11px] sm:text-xs text-ink-400">{sub}</div>}</div>
 }
 export function Field({ label, hint, error, children }: { label: string; hint?: string; error?: string; children: ReactNode }) {
   return <label className="block"><span className="label">{label}</span>{children}{error ? <span className="mt-1 block text-xs text-rose-400">{error}</span> : hint ? <span className="mt-1 block text-xs text-ink-500">{hint}</span> : null}</label>
@@ -37,7 +37,7 @@ export function Modal({ open, onClose, title, children, wide }: { open: boolean;
   return <div className="backdrop-scrim fixed inset-0 z-50 flex items-end justify-center p-3 backdrop-blur-sm sm:items-center sm:p-4" onClick={onClose}><div className={cx('rise max-h-[90dvh] w-full overflow-y-auto rounded-2xl border border-ink-700 bg-ink-850 p-5 shadow-2xl sm:p-6', wide ? 'max-w-2xl' : 'max-w-md')} onClick={(e) => e.stopPropagation()} role="dialog" aria-modal><div className="mb-4 flex items-center justify-between gap-2"><h3 className="text-base font-semibold text-ink-100">{title}</h3><button onClick={onClose} className="rounded-lg p-1.5 text-ink-400 hover:bg-ink-800 hover:text-ink-100" aria-label="Close"><X size={16} /></button></div>{children}</div></div>
 }
 export function Tabs<T extends string>({ tabs, value, onChange, small }: { tabs: Array<{ id: T; label: string }>; value: T; onChange: (t: T) => void; small?: boolean }) {
-  return <div className={cx('inline-flex max-w-full overflow-x-auto rounded-lg border border-ink-700 bg-ink-900 p-0.5', small ? 'text-xs' : 'text-sm')}>{tabs.map((t) => <button key={t.id} onClick={() => onChange(t.id)} className={cx('whitespace-nowrap rounded-md px-3 py-1 transition', value === t.id ? 'bg-ink-700 text-ink-100 shadow-xs' : 'text-ink-400 hover:text-ink-200')}>{t.label}</button>)}</div>
+  return <div className={cx('no-scrollbar inline-flex max-w-full overflow-x-auto rounded-lg border border-ink-700 bg-ink-900 p-0.5', small ? 'text-xs' : 'text-sm')}>{tabs.map((t) => <button key={t.id} onClick={() => onChange(t.id)} className={cx('whitespace-nowrap rounded-md px-3 py-1 transition', value === t.id ? 'bg-ink-700 text-ink-100 shadow-xs' : 'text-ink-400 hover:text-ink-200')}>{t.label}</button>)}</div>
 }
 
 // Toasts

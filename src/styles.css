@@ -99,6 +99,8 @@ body {
     var(--color-ink-950);
 }
 * { scrollbar-width: thin; scrollbar-color: var(--color-ink-600) transparent; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
 .num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
 .card { background: var(--card-bg); border: 1px solid var(--color-ink-700); border-radius: 14px; box-shadow: var(--card-shadow); }
 .glass { background: var(--glass-bg); backdrop-filter: blur(14px); border: 1px solid var(--glass-border); }

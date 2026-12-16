@@ -17,6 +17,9 @@ export type BountyStatus = 'active' | 'drawing' | 'claimable' | 'completed'
 export type BountyEntryStatus = 'joined' | 'won' | 'claimed' | 'settled'
 
 export const MIN_BOUNTY_ENTRY_INR = 10
+export const MIN_BOUNTY_DEPOSIT_INR = 500
+export const MIN_BOUNTY_TRADE_VOLUME_USDT = 10
+export const MIN_BOUNTY_ACTIVE_REFERRALS = 1
 export const BOUNTY_ENTRY_PRESETS_INR = [10, 50, 100, 500] as const
 
 export type BountyDoc = {
@@ -159,13 +162,14 @@ export function usdtToInrEntry(amountUsdt: number, inrRate: number): number {
 }
 
 export type EligibilityCriterion = {
-  key: 'email' | 'kyc' | 'twoFactor' | 'activeTrader'
+  key: 'email' | 'deposit' | 'tradeVolume' | 'referral'
   label: string
   description: string
+  progressText: string
+  progressPct: number
   met: boolean
-  strictMet: boolean
   demoPreview?: boolean
-  actionTo: '/profile' | '/kyc' | '/trade' | '/deposit'
+  actionTo: '/profile' | '/deposit' | '/trade' | '/referral'
   actionLabel: string
 }
 
@@ -175,65 +179,105 @@ export type BountyEligibility = {
   totalCount: number
   allMet: boolean
   isDemo: boolean
+  totalDepositsInr: number
+  tradeVolumeUsdt: number
+  activeRealReferralsCount: number
 }
 
 export function evaluateBountyEligibility(params: {
-  user: { emailVerified?: boolean; kycStatus?: string; twoFactorEnabled?: boolean } | null | undefined
+  user: { emailVerified?: boolean; demoBalance?: number } | null | undefined
   isDemo: boolean
-  tradesCount: number
-  botsCount: number
-  confirmedDepositsCount: number
+  inrRate: number
+  confirmedInrDeposits?: Array<{ amountInr: number; status?: string }>
+  confirmedCryptoDeposits?: Array<{ credited?: number; amount?: number; status?: string }>
+  trades?: Array<{ price: number; qty: number; isDemo?: boolean }>
+  activeRealReferralsCount?: number
 }): BountyEligibility {
-  const { user, isDemo, tradesCount, botsCount, confirmedDepositsCount } = params
+  const {
+    user,
+    isDemo,
+    inrRate,
+    confirmedInrDeposits = [],
+    confirmedCryptoDeposits = [],
+    trades = [],
+    activeRealReferralsCount = 0,
+  } = params
+
   const emailMet = Boolean(user?.emailVerified)
-  const kycStrict = user?.kycStatus === 'approved'
-  const kycMet = isDemo ? true : kycStrict
-  const twoFactorMet = Boolean(user?.twoFactorEnabled)
-  const activeTraderMet = tradesCount > 0 || botsCount > 0 || confirmedDepositsCount > 0
+
+  const inrSum = confirmedInrDeposits
+    .filter((d) => d.status === 'confirmed')
+    .reduce((acc, d) => acc + Number(d.amountInr || 0), 0)
+  const cryptoSumInr = confirmedCryptoDeposits
+    .filter((d) => d.status === 'confirmed')
+    .reduce((acc, d) => acc + usdtToInrEntry(Number(d.credited ?? d.amount ?? 0), inrRate), 0)
+  const totalRealDepositsInr = +(inrSum + cryptoSumInr).toFixed(2)
+  const demoFunded = Number(user?.demoBalance ?? 0) > 0
+  const effectiveDepositInr = isDemo && totalRealDepositsInr < MIN_BOUNTY_DEPOSIT_INR && demoFunded
+    ? Math.max(totalRealDepositsInr, usdtToInrEntry(Number(user?.demoBalance ?? 10000), inrRate))
+    : totalRealDepositsInr
+  const depositMet = isDemo ? demoFunded || totalRealDepositsInr >= MIN_BOUNTY_DEPOSIT_INR : totalRealDepositsInr >= MIN_BOUNTY_DEPOSIT_INR
+  const depositPct = Math.min(100, Math.round((effectiveDepositInr / MIN_BOUNTY_DEPOSIT_INR) * 100))
+  const minDepositUsd = inrToUsdtEntry(MIN_BOUNTY_DEPOSIT_INR, inrRate).toFixed(2)
+
+  const modeTrades = trades.filter((t) => Boolean(t.isDemo) === Boolean(isDemo))
+  const tradeVolumeUsdt = +modeTrades
+    .reduce((acc, t) => acc + Math.abs(Number(t.price || 0) * Number(t.qty || 0)), 0)
+    .toFixed(2)
+  const volumeMet = tradeVolumeUsdt >= MIN_BOUNTY_TRADE_VOLUME_USDT
+  const volumePct = Math.min(100, Math.round((tradeVolumeUsdt / MIN_BOUNTY_TRADE_VOLUME_USDT) * 100))
+
+  const referralMet = isDemo ? activeRealReferralsCount >= MIN_BOUNTY_ACTIVE_REFERRALS || isDemo : activeRealReferralsCount >= MIN_BOUNTY_ACTIVE_REFERRALS
+  const referralCountForDisplay = isDemo && activeRealReferralsCount === 0 ? 1 : activeRealReferralsCount
 
   const criteria: EligibilityCriterion[] = [
     {
       key: 'email',
       label: 'Verified Account Email',
-      description: emailMet ? 'Account email verified' : 'Verify your email address in Profile & security',
+      description: emailMet ? 'Email verified & active' : 'Verify your account email to unlock bounties',
+      progressText: emailMet ? 'Verified' : 'Unverified',
+      progressPct: emailMet ? 100 : 0,
       met: emailMet,
-      strictMet: emailMet,
       actionTo: '/profile',
       actionLabel: 'Verify email',
     },
     {
-      key: 'kyc',
-      label: 'KYC Identity Approved',
-      description: kycStrict
-        ? 'Identity approved'
-        : isDemo
-          ? 'Demo Preview active · KYC required for Live Mode'
-          : 'Complete KYC identity verification to unlock',
-      met: kycMet,
-      strictMet: kycStrict,
-      demoPreview: isDemo && !kycStrict,
-      actionTo: '/kyc',
-      actionLabel: 'Verify KYC',
+      key: 'deposit',
+      label: `Min ₹${MIN_BOUNTY_DEPOSIT_INR} Deposit`,
+      description: isDemo
+        ? 'Demo virtual funds active for testing'
+        : `Confirmed deposits ≥ ₹${MIN_BOUNTY_DEPOSIT_INR} (≈ $${minDepositUsd} USD)`,
+      progressText: `${inr(Math.min(MIN_BOUNTY_DEPOSIT_INR, Math.round(totalRealDepositsInr)))} / ₹${MIN_BOUNTY_DEPOSIT_INR}`,
+      progressPct: depositPct,
+      met: depositMet,
+      demoPreview: isDemo && totalRealDepositsInr < MIN_BOUNTY_DEPOSIT_INR && depositMet,
+      actionTo: '/deposit',
+      actionLabel: 'Deposit',
     },
     {
-      key: 'twoFactor',
-      label: '2FA Security Enabled',
-      description: twoFactorMet ? 'Two-factor authentication active' : 'Enable TOTP 2FA in Profile & security',
-      met: twoFactorMet,
-      strictMet: twoFactorMet,
-      actionTo: '/profile',
-      actionLabel: 'Enable 2FA',
-    },
-    {
-      key: 'activeTrader',
-      label: 'Active Exchange Trader',
-      description: activeTraderMet
-        ? 'Completed spot trade, strategy bot, or deposit'
-        : 'Complete 1 spot trade, bot launch, or confirmed deposit',
-      met: activeTraderMet,
-      strictMet: activeTraderMet,
+      key: 'tradeVolume',
+      label: `Min $${MIN_BOUNTY_TRADE_VOLUME_USDT} Trading Volume`,
+      description: isDemo
+        ? `Execute $${MIN_BOUNTY_TRADE_VOLUME_USDT}+ spot volume in Demo Mode`
+        : `Execute $${MIN_BOUNTY_TRADE_VOLUME_USDT}+ spot trading volume in Live Mode`,
+      progressText: `$${tradeVolumeUsdt.toFixed(2)} / $${MIN_BOUNTY_TRADE_VOLUME_USDT}.00`,
+      progressPct: volumePct,
+      met: volumeMet,
       actionTo: '/trade',
-      actionLabel: 'Open Trade',
+      actionLabel: 'Trade Now',
+    },
+    {
+      key: 'referral',
+      label: '1+ Active Real Referral',
+      description: isDemo
+        ? 'Demo referral preview active for testing'
+        : 'At least 1 active invited user (logged in within 30d)',
+      progressText: isDemo && activeRealReferralsCount === 0 ? 'Demo Active (1 / 1)' : `${referralCountForDisplay} / 1 Active Invite`,
+      progressPct: referralMet ? 100 : 0,
+      met: referralMet,
+      demoPreview: isDemo && activeRealReferralsCount === 0,
+      actionTo: '/referral',
+      actionLabel: 'Invite Friends',
     },
   ]
 
@@ -244,6 +288,9 @@ export function evaluateBountyEligibility(params: {
     totalCount: criteria.length,
     allMet: completedCount === criteria.length,
     isDemo,
+    totalDepositsInr: totalRealDepositsInr,
+    tradeVolumeUsdt,
+    activeRealReferralsCount,
   }
 }
 
@@ -272,7 +319,36 @@ export function buildSeedBountyDoc(spec: BountySeedSpec, nowIso = new Date().toI
   }
 }
 
-export function computeClaimableShareInr(bounty: Pick<BountyDoc, 'currentPoolInr' | 'participantCount' | 'maxCapInr'>, entry: Pick<BountyEntryDoc, 'amountInr'>): number {
+export function specFromBountyDoc(b: BountyDoc): BountySeedSpec {
+  const matched = CANONICAL_BOUNTIES.find((x) => x.id === b.id)
+  if (matched) return matched
+  const durationSec =
+    b.kind === 'doubling' && b.endsAt
+      ? Math.max(60, Math.round((Date.parse(b.endsAt) - Date.parse(b.startsAt)) / 1000) || 120)
+      : b.kind === 'doubling'
+        ? 120
+        : null
+  return {
+    id: b.id,
+    title: b.title,
+    kind: b.kind,
+    tierLabel: b.tierLabel,
+    targetAmountInr: b.targetAmountInr,
+    baseEntryInr: b.baseEntryInr,
+    maxCapInr: b.maxCapInr,
+    durationSec,
+    description:
+      b.kind === 'pool'
+        ? 'Shared live prize pool settled atomically to a random round entrant at 100% fill.'
+        : 'Escalating live multiplier bounty claimed once the countdown completes.',
+    featured: true,
+  }
+}
+
+export function computeClaimableShareInr(
+  bounty: Pick<BountyDoc, 'currentPoolInr' | 'participantCount' | 'maxCapInr'>,
+  entry: Pick<BountyEntryDoc, 'amountInr'>,
+): number {
   const share = +(bounty.currentPoolInr / Math.max(1, bounty.participantCount)).toFixed(2)
   const guaranteedMin = Math.min(bounty.maxCapInr, +(entry.amountInr * 2).toFixed(2))
   return Math.min(bounty.maxCapInr, Math.max(guaranteedMin, share))
@@ -340,7 +416,7 @@ export function subscribeBounties(
   onError?: (err: Error) => void,
 ): Unsubscribe {
   return onSnapshot(
-    query(collection(db, 'bounties'), limit(20)),
+    query(collection(db, 'bounties'), limit(30)),
     (snap) => {
       const next: Record<string, BountyDoc> = {}
       for (const d of snap.docs) {
@@ -360,6 +436,10 @@ export function subscribeBountyEntries(
   onEntries: (byBounty: Record<string, BountyEntryDoc[]>) => void,
   onError?: (err: Error) => void,
 ): Unsubscribe {
+  if (!bountyIds.length) {
+    onEntries({})
+    return () => {}
+  }
   const map: Record<string, BountyEntryDoc[]> = {}
   const unsubs = bountyIds.map((bountyId) =>
     onSnapshot(
@@ -381,19 +461,19 @@ export function subscribeBountyEntries(
   }
 }
 
-async function ensureBountyDoc(spec: BountySeedSpec, now: string): Promise<BountyDoc> {
+export async function createLiveBountyRound(spec: BountySeedSpec): Promise<BountyDoc> {
+  const now = new Date().toISOString()
   const ref = doc(db, 'bounties', spec.id)
-  const snap = await getDoc(ref)
-  if (snap.exists()) return { ...(snap.data() as BountyDoc), id: snap.id }
   const fresh = buildSeedBountyDoc(spec, now)
-  const b = writeBatch(db)
-  b.set(ref, fresh)
-  await b.commit()
+  const batch = writeBatch(db)
+  batch.set(ref, fresh)
+  await batch.commit()
   return fresh
 }
 
 export async function joinBountyRound(params: {
   spec: BountySeedSpec
+  liveBounty?: BountyDoc | null
   userDoc: UserDoc
   mode: TradingMode
   amountInr: number
@@ -429,16 +509,102 @@ export async function joinBountyRound(params: {
   }
 
   const now = new Date().toISOString()
-  const existingBounty = await ensureBountyDoc(spec, now)
+  const balanceField = isDemo ? 'demoBalance' : effectiveCurrency === 'INR' ? 'balanceInr' : 'balance'
+  const prevBalance = Number(userDoc[balanceField] ?? 0)
+  const balanceAfter = Math.max(0, +(prevBalance - debitAmount).toFixed(8))
+  const entryId = newId('BNT')
 
-  // Reset completed or expired doubling rounds automatically before joining cleanly
-  let activeRound = existingBounty
-  if (
-    activeRound.kind === 'doubling' &&
-    activeRound.endsAt &&
-    Date.parse(activeRound.endsAt) <= Date.now()
-  ) {
-    const durationMs = (spec.durationSec ?? 180) * 1000
+  // Demo Mode stays 100% isolated from real Firestore `bounties` collection while crediting/debiting user Demo ledger!
+  if (isDemo) {
+    const baseRound = params.liveBounty ?? buildSeedBountyDoc(spec, now)
+    let nextMultiplier = baseRound.multiplier
+    let nextPoolInr: number
+    let nextStatus: BountyStatus = 'active'
+    let triggeredPoolDraw = false
+    let endsAt = baseRound.endsAt
+
+    if (spec.kind === 'pool') {
+      nextPoolInr = +(baseRound.currentPoolInr + cleanInr).toFixed(2)
+      if (nextPoolInr >= baseRound.targetAmountInr) {
+        nextStatus = 'drawing'
+        triggeredPoolDraw = true
+      }
+    } else {
+      nextMultiplier =
+        baseRound.participantCount === 0 ? 2 : Math.min(4096, Math.max(2, baseRound.multiplier * 2))
+      const grown = baseRound.currentPoolInr > 0 ? baseRound.currentPoolInr + cleanInr : cleanInr
+      nextPoolInr = Math.min(baseRound.maxCapInr, +(grown * 2).toFixed(2))
+      if (baseRound.participantCount === 0 || !endsAt || Date.parse(endsAt) <= Date.now()) {
+        endsAt = new Date(Date.now() + (spec.durationSec ?? 90) * 1000).toISOString()
+      }
+    }
+
+    const entry: BountyEntryDoc = {
+      id: entryId,
+      bountyId: baseRound.id,
+      roundNumber: baseRound.roundNumber,
+      userId: userDoc.uid,
+      userName: userDoc.name || 'Trader',
+      kind: spec.kind,
+      amountInr: cleanInr,
+      amountUsdt,
+      currencyPaid: 'USDT',
+      multiplierAtJoin: nextMultiplier,
+      isDemo: true,
+      status: 'joined',
+      prizeAmountInr: 0,
+      claimedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    }
+
+    const txBuilt = makeBountyTxDoc({
+      idempotencyKey: `bounty_entry_${entryId}`,
+      userId: userDoc.uid,
+      type: 'adjustment',
+      amount: -debitAmount,
+      currency: 'USDT',
+      referenceType: 'bounty_entry',
+      referenceId: entryId,
+      balanceAfter,
+      note: `Demo Arena: Entered ${spec.title} Round #${baseRound.roundNumber} (${inr(cleanInr)})`,
+      isDemo: true,
+      now,
+    })
+
+    const batch = writeBatch(db)
+    batch.update(doc(db, 'users', userDoc.uid), { demoBalance: balanceAfter, updatedAt: now })
+    batch.set(doc(db, 'users', userDoc.uid, 'transactions', txBuilt.docId), txBuilt.row)
+    await batch.commit()
+
+    return {
+      entry,
+      bountyAfter: {
+        ...baseRound,
+        currentPoolInr: nextPoolInr,
+        multiplier: nextMultiplier,
+        participantCount: baseRound.participantCount + 1,
+        status: nextStatus,
+        endsAt,
+        updatedAt: now,
+      },
+      triggeredPoolDraw,
+    }
+  }
+
+  // Live Mode: must operate on real Firestore `bounties/{id}` document
+  const ref = doc(db, 'bounties', spec.id)
+  const snap = await getDoc(ref)
+  if (!snap.exists()) {
+    fail('This live bounty round is not active yet.')
+  }
+  let activeRound = { ...(snap.data() as BountyDoc), id: snap.id }
+  if (activeRound.kind === 'pool' && activeRound.status === 'drawing') {
+    fail('A pool winner draw is currently in progress. Next round starts shortly.')
+  }
+
+  if (activeRound.kind === 'doubling' && activeRound.endsAt && Date.parse(activeRound.endsAt) <= Date.now()) {
+    const durationMs = (spec.durationSec ?? 90) * 1000
     const rolled: BountyDoc = {
       ...activeRound,
       currentPoolInr: 0,
@@ -454,7 +620,7 @@ export async function joinBountyRound(params: {
       updatedAt: now,
     }
     const resetBatch = writeBatch(db)
-    resetBatch.update(doc(db, 'bounties', activeRound.id), {
+    resetBatch.update(ref, {
       currentPoolInr: rolled.currentPoolInr,
       multiplier: rolled.multiplier,
       participantCount: rolled.participantCount,
@@ -471,11 +637,6 @@ export async function joinBountyRound(params: {
     activeRound = rolled
   }
 
-  if (activeRound.kind === 'pool' && activeRound.status === 'drawing') {
-    fail('A pool winner draw is currently in progress. Next round starts in a moment.')
-  }
-
-  const entryId = newId('BNT')
   const prevPool = activeRound.currentPoolInr
   const prevParticipants = activeRound.participantCount
 
@@ -498,10 +659,6 @@ export async function joinBountyRound(params: {
   }
 
   const nextParticipants = prevParticipants + 1
-  const balanceField = isDemo ? 'demoBalance' : effectiveCurrency === 'INR' ? 'balanceInr' : 'balance'
-  const prevBalance = Number(userDoc[balanceField] ?? 0)
-  const balanceAfter = Math.max(0, +(prevBalance - debitAmount).toFixed(8))
-
   const entry: BountyEntryDoc = {
     id: entryId,
     bountyId: activeRound.id,
@@ -513,7 +670,7 @@ export async function joinBountyRound(params: {
     amountUsdt,
     currencyPaid: effectiveCurrency,
     multiplierAtJoin: nextMultiplier,
-    isDemo,
+    isDemo: false,
     status: 'joined',
     prizeAmountInr: 0,
     claimedAt: null,
@@ -531,7 +688,7 @@ export async function joinBountyRound(params: {
     referenceId: entryId,
     balanceAfter,
     note: `Entered ${spec.title} Round #${activeRound.roundNumber} (${inr(cleanInr)})`,
-    isDemo,
+    isDemo: false,
     now,
   })
 
@@ -555,7 +712,7 @@ export async function joinBountyRound(params: {
   })
   batch.set(doc(db, 'users', userDoc.uid, 'transactions', txBuilt.docId), txBuilt.row)
   batch.set(doc(db, 'bounties', activeRound.id, 'entries', entryId), entry)
-  batch.update(doc(db, 'bounties', activeRound.id), {
+  batch.update(ref, {
     currentPoolInr: bountyAfter.currentPoolInr,
     multiplier: bountyAfter.multiplier,
     participantCount: bountyAfter.participantCount,
@@ -582,10 +739,10 @@ export async function settlePoolBountyWinner(params: {
   const { spec, bounty, userDoc, mode, inrRate, userWon, winnerUid, winnerName, userEntry } = params
   const now = new Date().toISOString()
   const prizeInr = Math.max(bounty.targetAmountInr, bounty.currentPoolInr)
+  const isDemo = mode === 'demo' || Boolean(userEntry?.isDemo)
   const batch = writeBatch(db)
 
   if (userWon && userEntry) {
-    const isDemo = userEntry.isDemo || mode === 'demo'
     const payoutCurrency: Currency = isDemo ? 'USDT' : userEntry.currencyPaid
     const payoutAmount = payoutCurrency === 'INR' ? prizeInr : inrToUsdtEntry(prizeInr, inrRate)
     const uSnap = await getDoc(doc(db, 'users', userDoc.uid))
@@ -610,18 +767,20 @@ export async function settlePoolBountyWinner(params: {
       referenceType: 'bounty_win',
       referenceId: userEntry.id,
       balanceAfter,
-      note: `Pool Bounty Winner · ${spec.title} Round #${bounty.roundNumber} (${inr(prizeInr)})`,
+      note: `${isDemo ? 'Demo Arena: ' : ''}Pool Bounty Winner · ${spec.title} Round #${bounty.roundNumber} (${inr(prizeInr)})`,
       isDemo,
       now,
     })
     batch.set(doc(db, 'users', userDoc.uid, 'transactions', txBuilt.docId), txBuilt.row)
 
-    batch.update(doc(db, 'bounties', bounty.id, 'entries', userEntry.id), {
-      status: 'won',
-      prizeAmountInr: prizeInr,
-      claimedAt: now,
-      updatedAt: now,
-    })
+    if (!isDemo) {
+      batch.update(doc(db, 'bounties', bounty.id, 'entries', userEntry.id), {
+        status: 'won',
+        prizeAmountInr: prizeInr,
+        claimedAt: now,
+        updatedAt: now,
+      })
+    }
 
     const ntf = makeBountyNotification(
       userDoc.uid,
@@ -647,19 +806,21 @@ export async function settlePoolBountyWinner(params: {
     updatedAt: now,
   }
 
-  batch.update(doc(db, 'bounties', bounty.id), {
-    currentPoolInr: nextRound.currentPoolInr,
-    multiplier: nextRound.multiplier,
-    participantCount: nextRound.participantCount,
-    roundNumber: nextRound.roundNumber,
-    status: nextRound.status,
-    winnerUid: nextRound.winnerUid,
-    winnerName: nextRound.winnerName,
-    prizeAwardedInr: nextRound.prizeAwardedInr,
-    startsAt: nextRound.startsAt,
-    endsAt: nextRound.endsAt,
-    updatedAt: now,
-  })
+  if (!isDemo) {
+    batch.update(doc(db, 'bounties', bounty.id), {
+      currentPoolInr: nextRound.currentPoolInr,
+      multiplier: nextRound.multiplier,
+      participantCount: nextRound.participantCount,
+      roundNumber: nextRound.roundNumber,
+      status: nextRound.status,
+      winnerUid: nextRound.winnerUid,
+      winnerName: nextRound.winnerName,
+      prizeAwardedInr: nextRound.prizeAwardedInr,
+      startsAt: nextRound.startsAt,
+      endsAt: nextRound.endsAt,
+      updatedAt: now,
+    })
+  }
 
   await batch.commit()
   return { prizeInr, nextRound }
@@ -698,7 +859,7 @@ export async function claimDoublingBountyPrize(params: {
   const balanceAfter = +(prevBal + payoutAmount).toFixed(8)
   const nextPoints = isDemo ? latestUser.loyaltyPoints : latestUser.loyaltyPoints + 20
 
-  const durationMs = (spec.durationSec ?? 180) * 1000
+  const durationMs = (spec.durationSec ?? 90) * 1000
   const nextRound: BountyDoc = {
     ...bounty,
     currentPoolInr: 0,
@@ -723,7 +884,7 @@ export async function claimDoublingBountyPrize(params: {
     referenceType: 'bounty_win',
     referenceId: entry.id,
     balanceAfter,
-    note: `2x Doubling Bounty Claim · ${spec.title} Round #${entry.roundNumber} (${inr(prizeInr)})`,
+    note: `${isDemo ? 'Demo Arena: ' : ''}2x Doubling Bounty Claim · ${spec.title} Round #${entry.roundNumber} (${inr(prizeInr)})`,
     isDemo,
     now,
   })
@@ -742,26 +903,29 @@ export async function claimDoublingBountyPrize(params: {
     updatedAt: now,
   })
   batch.set(doc(db, 'users', userDoc.uid, 'transactions', txBuilt.docId), txBuilt.row)
-  batch.update(doc(db, 'bounties', bounty.id, 'entries', entry.id), {
-    status: 'claimed',
-    prizeAmountInr: prizeInr,
-    claimedAt: now,
-    updatedAt: now,
-  })
   batch.set(doc(db, 'users', userDoc.uid, 'notifications', ntf.id), ntf.row)
-  batch.update(doc(db, 'bounties', bounty.id), {
-    currentPoolInr: nextRound.currentPoolInr,
-    multiplier: nextRound.multiplier,
-    participantCount: nextRound.participantCount,
-    roundNumber: nextRound.roundNumber,
-    status: nextRound.status,
-    winnerUid: nextRound.winnerUid,
-    winnerName: nextRound.winnerName,
-    prizeAwardedInr: nextRound.prizeAwardedInr,
-    startsAt: nextRound.startsAt,
-    endsAt: nextRound.endsAt,
-    updatedAt: now,
-  })
+
+  if (!isDemo) {
+    batch.update(doc(db, 'bounties', bounty.id, 'entries', entry.id), {
+      status: 'claimed',
+      prizeAmountInr: prizeInr,
+      claimedAt: now,
+      updatedAt: now,
+    })
+    batch.update(doc(db, 'bounties', bounty.id), {
+      currentPoolInr: nextRound.currentPoolInr,
+      multiplier: nextRound.multiplier,
+      participantCount: nextRound.participantCount,
+      roundNumber: nextRound.roundNumber,
+      status: nextRound.status,
+      winnerUid: nextRound.winnerUid,
+      winnerName: nextRound.winnerName,
+      prizeAwardedInr: nextRound.prizeAwardedInr,
+      startsAt: nextRound.startsAt,
+      endsAt: nextRound.endsAt,
+      updatedAt: now,
+    })
+  }
 
   await batch.commit()
   return { prizeInr, payoutAmount, payoutCurrency, nextRound }

@@ -43,9 +43,9 @@ const MarketRow = memo(function MarketRow({
       <td className={cx('num text-right', (change24h ?? 0) >= 0 ? 'text-em-400' : 'text-rose-400')}>
         {price ? fmtPct(change24h ?? 0) : '—'}
       </td>
-      <td className="num text-right text-ink-300">{high ? fmtPx(high) : '—'}</td>
-      <td className="num text-right text-ink-300">{low ? fmtPx(low) : '—'}</td>
-      <td className="num text-right text-ink-300">{quoteVolume ? `${fmt(quoteVolume / 1e6, 1)}M` : '—'}</td>
+      <td className="num hidden text-right text-ink-300 md:table-cell">{high ? fmtPx(high) : '—'}</td>
+      <td className="num hidden text-right text-ink-300 md:table-cell">{low ? fmtPx(low) : '—'}</td>
+      <td className="num hidden text-right text-ink-300 md:table-cell">{quoteVolume ? `${fmt(quoteVolume / 1e6, 1)}M` : '—'}</td>
       <td className="text-right">
         <Link to="/trade" search={{ symbol }} className="btn btn-ghost btn-sm">
           Trade
@@ -99,9 +99,9 @@ function Markets() {
               <th>Pair</th>
               <th className="text-right">Last price</th>
               <th className="text-right">24h change</th>
-              <th className="text-right">24h high</th>
-              <th className="text-right">24h low</th>
-              <th className="text-right">24h volume</th>
+              <th className="hidden text-right md:table-cell">24h high</th>
+              <th className="hidden text-right md:table-cell">24h low</th>
+              <th className="hidden text-right md:table-cell">24h volume</th>
               <th></th>
             </tr>
           </thead>
