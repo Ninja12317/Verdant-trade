@@ -1,0 +1,12 @@
+node_modules/
+.pnpm-store/
+.env
+.env.*
+!.env.example
+.tanstack/
+.nitro/
+.output/
+.vercel/
+dist/
+.DS_Store
+*.log

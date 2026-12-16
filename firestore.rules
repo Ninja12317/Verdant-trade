@@ -1,0 +1,1196 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Verdant Exchange (Firebase Spark Plan)
+// ===============================================================
+//
+// Client-only Firebase Web SDK architecture (no Cloud Functions / Admin SDK).
+// All user financial ledgers, orders, bots, deposits, withdrawals, rewards,
+// and profiles execute directly under authenticated user/admin authority
+// via Firestore transactions and security rule invariants.
+//
+// Collection: users/{userId}
+// Document ID: Firebase Auth UID
+// Fields:
+//   - id: string (required, == userId, immutable)
+//   - uid: string (required, == userId, immutable)
+//   - email: string (required, valid email or empty, <= 254, immutable for non-admin)
+//   - name: string (required, 1..120 chars)
+//   - role: string (required, 'user' | 'admin' | 'support', 'user' on create, immutable for non-admin)
+//   - emailVerified: bool (required)
+//   - twoFactorEnabled: bool (required)
+//   - twoFactorSecret: string | null (required, null or 16..128 chars)
+//   - kycStatus: string (required, 'none' | 'pending' | 'approved' | 'rejected', 'none' on create)
+//   - kycData: map | null (required, null or strict 7-field KYC object)
+//   - referralCode: string (required, 4..32 chars, immutable for non-admin)
+//   - referredBy: string | null (required, null or UID != userId, immutable for non-admin)
+//   - balance: number (required, >= 0, == 0 on create)
+//   - locked: number (required, >= 0, == 0 on create)
+//   - balanceInr: number (required, >= 0, == 0 on create)
+//   - lockedInr: number (required, >= 0, == 0 on create)
+//   - demoBalance: number (required, >= 0, == 10000 on create)
+//   - loyaltyPoints: number (required, >= 0, == 0 on create)
+//   - tier: string (required, 'Standard' | 'Silver' | 'Gold' | 'VIP', 'Standard' on create)
+//   - isDemo: bool (required, false on create, immutable for non-admin)
+//   - status: string (required, 'active' | 'suspended', 'active' on create, immutable for non-admin)
+//   - lastLoginAt: string | null (required, ISO-8601 date string or null)
+//   - createdAt: string (required, ISO-8601 date string, immutable)
+//   - updatedAt: string (required, ISO-8601 date string)
+//
+// Subcollection: users/{userId}/transactions/{txId}
+//   - Immutable ledger entries (delete: false).
+//   - Fields: id, txId, userId, type, amount, currency, network, fee, commission,
+//     status, txHash, referenceType, referenceId, idempotencyKey, balanceAfter,
+//     note, isDemo, createdAt, updatedAt.
+//
+// Subcollection: users/{userId}/deposits/{depId}
+//   - Crypto deposit intents; owner submits txHash or expires pending; admin confirms/rejects.
+//
+// Subcollection: users/{userId}/withdrawals/{wdId}
+//   - Crypto withdrawal requests; owner creates (and rolls back on ledger error); admin advances/rejects.
+//
+// Subcollection: users/{userId}/inrDeposits/{inrDepId}
+//   - INR UPI/Bank deposits; owner submits UTR/payerName or cancels; admin confirms/rejects.
+//
+// Subcollection: users/{userId}/inrWithdrawals/{inrWdId}
+//   - INR UPI/Bank payouts; owner creates (and rolls back on ledger error); admin advances/rejects.
+//
+// Subcollection: users/{userId}/holdings/{holdingId}
+//   - Per-asset spot balances (`{demo|real}_{ASSET}`).
+//
+// Subcollection: users/{userId}/orders/{orderId}
+//   - Market and limit orders (`open` -> `filled` | `cancelled`).
+//
+// Subcollection: users/{userId}/trades/{tradeId}
+//   - Executed trade fills.
+//
+// Subcollection: users/{userId}/bots/{botId}
+//   - Automated trading bots (`running` | `paused` | `stopped`).
+//
+// Subcollection: users/{userId}/rewards/{rewardId}
+//   - Milestone and INR welcome rewards.
+//
+// Subcollection: users/{userId}/notifications/{notifId}
+//   - User notifications (`read` toggleable).
+//
+// Subcollection: users/{userId}/sessions/{sessionId}
+//   - Active browser session records.
+//
+// Subcollection: users/{userId}/authTokens/{tokenId}
+//   - Short-lived 6-digit 2FA/withdrawal confirmation tokens.
+//
+// Subcollection: users/{userId}/auditLogs/{auditId}
+//   - Append-only audit logs (update: false, delete: false).
+//
+// Shared / Catalog Collections:
+//   - settings/{key}: Platform configuration (public read, admin write).
+//   - tradingPairs/{symbol}: Listed spot pairs & fees (public read, admin write).
+//   - campaigns/{campaignId}: Promotional/loyalty campaigns (public read, admin write).
+//   - nftCollections/{colId}: NFT collection catalog (public read, admin write).
+//   - nfts/{nftId}: NFT items (public read, buyer first-claim / listed purchase / owner listing / admin write).
+//   - nftTransactions/{txId}: NFT purchase receipts (public read, buyer create, admin update/delete).
+//   - referrals/{code}: Referral code directory (signed-in read, owner create, admin update/delete).
+//   - referralSignups/{uid}: Invited-user status without PII (owner/referrer/admin read, owner create/update, admin delete).
+//   - referralEvents/{eventId}: Commission events (earner/source/admin read, source/admin create, admin update/delete).
+//   - usedReferences/{refKey}: Global duplicate-UTR / duplicate-txHash guard (signed-in get, admin list, owner create, update/delete false).
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAuthenticated() {
+      return isSignedIn();
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isDocOwner() {
+      return isSignedIn() && request.auth.uid == resource.data.uid;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function userExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalStr(val, minLen, maxLen) {
+      return val == null || (val is string && val.size() >= minLen && val.size() <= maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() >= 20 &&
+        dateStr.size() <= 40 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})$");
+    }
+
+    function isNonNegNumber(val) {
+      return val is number && val >= 0 && val <= 1000000000000;
+    }
+
+    function isPosNumber(val) {
+      return val is number && val > 0 && val <= 1000000000000;
+    }
+
+    function isBoundedNumber(val) {
+      return val is number && val >= -1000000000000 && val <= 1000000000000;
+    }
+
+    function isValidRiskFlags(flags) {
+      return flags == null || (
+        flags is list &&
+        flags.size() <= 10 &&
+        flags.hasOnly(['large_amount', 'new_account', 'recent_login_no_2fa', 'no_2fa'])
+      );
+    }
+
+    function isValidBotConfig(cfg) {
+      return cfg is map &&
+        cfg.keys().size() <= 10 &&
+        cfg.keys().hasOnly(['lower', 'upper', 'grids', 'interval']) &&
+        (!('lower' in cfg) || isBoundedNumber(cfg.lower)) &&
+        (!('upper' in cfg) || isBoundedNumber(cfg.upper)) &&
+        (!('grids' in cfg) || isBoundedNumber(cfg.grids)) &&
+        (!('interval' in cfg) || isValidStr(cfg.interval, 1, 32));
+    }
+
+    function isValidKycData(kyc) {
+      return kyc == null || (
+        kyc is map &&
+        kyc.keys().hasAll(['fullName', 'dob', 'country', 'docType', 'docNumber', 'address', 'submittedAt']) &&
+        kyc.keys().hasOnly(['fullName', 'dob', 'country', 'docType', 'docNumber', 'address', 'submittedAt']) &&
+        isValidStr(kyc.fullName, 3, 80) &&
+        kyc.dob is string && kyc.dob.matches("^\\d{4}-\\d{2}-\\d{2}$") &&
+        isValidStr(kyc.country, 2, 60) &&
+        kyc.docType in ['passport', 'national_id', 'drivers_license'] &&
+        isValidStr(kyc.docNumber, 4, 40) &&
+        isValidStr(kyc.address, 5, 200) &&
+        isValidDateString(kyc.submittedAt)
+      );
+    }
+
+    function isValidInrPayout(payout, method) {
+      return payout is map && (
+        (method == 'upi' &&
+          payout.keys().hasAll(['upiId']) &&
+          payout.keys().hasOnly(['upiId']) &&
+          isValidStr(payout.upiId, 3, 128)) ||
+        (method == 'bank' &&
+          payout.keys().hasAll(['holder', 'account', 'ifsc']) &&
+          payout.keys().hasOnly(['holder', 'account', 'ifsc', 'bank']) &&
+          isValidStr(payout.holder, 2, 80) &&
+          isValidStr(payout.account, 9, 18) &&
+          isValidStr(payout.ifsc, 11, 11) &&
+          (!('bank' in payout) || isValidOptionalStr(payout.bank, 0, 80)))
+      );
+    }
+
+    function isValidAuditDetails(d) {
+      return d == null || (
+        isAdmin()
+          ? (d is map && d.keys().size() <= 100)
+          : (d is map &&
+             d.keys().size() <= 12 &&
+             d.keys().hasOnly([
+               'symbol', 'side', 'type', 'qty', 'price', 'demo',
+               'name', 'strategy', 'risk', 'pair', 'capital', 'config',
+               'network', 'amount', 'flags', 'method', 'amountInr', 'rate',
+               'reference', 'usdtAmount', 'from', 'to', 'fee', 'feePct',
+               'net', 'receive', 'key'
+             ]) &&
+             (!('symbol' in d) || isValidStr(d.symbol, 2, 16)) &&
+             (!('side' in d) || d.side in ['buy', 'sell']) &&
+             (!('type' in d) || d.type in ['market', 'limit']) &&
+             (!('qty' in d) || isBoundedNumber(d.qty)) &&
+             (!('price' in d) || isBoundedNumber(d.price)) &&
+             (!('demo' in d) || d.demo is bool) &&
+             (!('name' in d) || isValidStr(d.name, 1, 120)) &&
+             (!('strategy' in d) || d.strategy in ['grid', 'dca', 'ai', 'trend']) &&
+             (!('risk' in d) || d.risk in ['conservative', 'balanced', 'advanced']) &&
+             (!('pair' in d) || isValidStr(d.pair, 2, 16)) &&
+             (!('capital' in d) || isBoundedNumber(d.capital)) &&
+             (!('config' in d) || isValidBotConfig(d.config)) &&
+             (!('network' in d) || d.network in ['TRC20', 'ERC20', 'BEP20']) &&
+             (!('amount' in d) || isBoundedNumber(d.amount)) &&
+             (!('flags' in d) || isValidRiskFlags(d.flags)) &&
+             (!('method' in d) || d.method in ['upi', 'bank']) &&
+             (!('amountInr' in d) || isBoundedNumber(d.amountInr)) &&
+             (!('rate' in d) || isBoundedNumber(d.rate)) &&
+             (!('reference' in d) || isValidStr(d.reference, 1, 64)) &&
+             (!('usdtAmount' in d) || isBoundedNumber(d.usdtAmount)) &&
+             (!('from' in d) || d.from in ['INR', 'USDT']) &&
+             (!('to' in d) || d.to in ['INR', 'USDT']) &&
+             (!('fee' in d) || isBoundedNumber(d.fee)) &&
+             (!('feePct' in d) || isBoundedNumber(d.feePct)) &&
+             (!('net' in d) || isBoundedNumber(d.net)) &&
+             (!('receive' in d) || isBoundedNumber(d.receive)) &&
+             (!('key' in d) || isValidStr(d.key, 1, 64)))
+      );
+    }
+
+    function isValidNftAttributes(attrs) {
+      return isAdmin()
+        ? (attrs is map && attrs.keys().size() <= 16)
+        : (attrs is map &&
+           attrs.keys().hasOnly(['palette', 'geometry', 'density', 'edition']) &&
+           (!('palette' in attrs) || isValidStr(attrs.palette, 1, 40)) &&
+           (!('geometry' in attrs) || isValidStr(attrs.geometry, 1, 40)) &&
+           (!('density' in attrs) || isNonNegNumber(attrs.density)) &&
+           (!('edition' in attrs) || isValidStr(attrs.edition, 1, 40)));
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data, userId) {
+      let fields = [
+        'id', 'uid', 'email', 'name', 'role', 'emailVerified',
+        'twoFactorEnabled', 'twoFactorSecret', 'kycStatus', 'kycData',
+        'referralCode', 'referredBy', 'balance', 'locked', 'balanceInr',
+        'lockedInr', 'demoBalance', 'loyaltyPoints', 'tier', 'isDemo',
+        'status', 'lastLoginAt', 'createdAt', 'updatedAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == userId &&
+        data.uid == userId &&
+        data.email is string && data.email.size() <= 254 &&
+        (data.email.size() == 0 || isValidEmail(data.email)) &&
+        isValidStr(data.name, 1, 120) &&
+        data.role in ['user', 'admin', 'support'] &&
+        data.emailVerified is bool &&
+        data.twoFactorEnabled is bool &&
+        isValidOptionalStr(data.twoFactorSecret, 16, 128) &&
+        (!data.twoFactorEnabled || data.twoFactorSecret is string) &&
+        data.kycStatus in ['none', 'pending', 'approved', 'rejected'] &&
+        isValidKycData(data.kycData) &&
+        isValidStr(data.referralCode, 4, 32) &&
+        isValidOptionalStr(data.referredBy, 1, 128) &&
+        data.referredBy != userId &&
+        isNonNegNumber(data.balance) &&
+        isNonNegNumber(data.locked) &&
+        isNonNegNumber(data.balanceInr) &&
+        isNonNegNumber(data.lockedInr) &&
+        isNonNegNumber(data.demoBalance) &&
+        isNonNegNumber(data.loyaltyPoints) &&
+        data.tier in ['Standard', 'Silver', 'Gold', 'VIP'] &&
+        data.isDemo is bool &&
+        data.status in ['active', 'suspended'] &&
+        (data.lastLoginAt == null || isValidDateString(data.lastLoginAt)) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidNewUser(data, userId) {
+      return data.uid == userId &&
+        data.id == userId &&
+        data.role == 'user' &&
+        data.kycStatus == 'none' &&
+        data.kycData == null &&
+        data.twoFactorEnabled == false &&
+        data.twoFactorSecret == null &&
+        data.status == 'active' &&
+        data.isDemo == false &&
+        data.balance == 0 &&
+        data.locked == 0 &&
+        data.balanceInr == 0 &&
+        data.lockedInr == 0 &&
+        data.demoBalance == 10000 &&
+        data.loyaltyPoints == 0 &&
+        data.tier == 'Standard';
+    }
+
+    function isValidUserOwnerUpdate() {
+      return request.resource.data.uid == resource.data.uid &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.email == resource.data.email &&
+        request.resource.data.role == resource.data.role &&
+        request.resource.data.status == resource.data.status &&
+        request.resource.data.isDemo == resource.data.isDemo &&
+        request.resource.data.referralCode == resource.data.referralCode &&
+        request.resource.data.referredBy == resource.data.referredBy &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        (request.resource.data.kycStatus == resource.data.kycStatus ||
+          (resource.data.kycStatus in ['none', 'rejected'] &&
+           request.resource.data.kycStatus == 'pending')) &&
+        (resource.data.kycStatus != 'approved' ||
+          request.resource.data.kycData == resource.data.kycData);
+    }
+
+    function isValidTransaction(data, userId, txId) {
+      let fields = [
+        'id', 'txId', 'userId', 'type', 'amount', 'currency', 'network',
+        'fee', 'commission', 'status', 'txHash', 'referenceType',
+        'referenceId', 'idempotencyKey', 'balanceAfter', 'note',
+        'isDemo', 'createdAt', 'updatedAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == txId &&
+        isValidStr(data.txId, 1, 64) &&
+        data.userId == userId &&
+        data.type in [
+          'deposit', 'withdrawal', 'withdrawal_refund', 'trade_buy', 'trade_sell',
+          'bot_allocation', 'bot_release', 'bot_pnl', 'convert_out', 'convert_in',
+          'nft_buy', 'referral_commission', 'reward', 'adjustment'
+        ] &&
+        isBoundedNumber(data.amount) &&
+        data.currency in ['USDT', 'INR'] &&
+        isValidOptionalStr(data.network, 1, 32) &&
+        isNonNegNumber(data.fee) &&
+        isNonNegNumber(data.commission) &&
+        data.status in ['pending', 'completed', 'rejected', 'failed', 'reversed'] &&
+        isValidOptionalStr(data.txHash, 1, 128) &&
+        isValidOptionalStr(data.referenceType, 1, 40) &&
+        (data.referenceId == null || isBoundedNumber(data.referenceId) || isValidStr(data.referenceId, 1, 128)) &&
+        isValidOptionalStr(data.idempotencyKey, 1, 128) &&
+        isNonNegNumber(data.balanceAfter) &&
+        isValidOptionalStr(data.note, 0, 500) &&
+        data.isDemo is bool &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidDeposit(data, userId, depId) {
+      let fields = [
+        'id', 'userId', 'network', 'address', 'amount', 'fee', 'credited',
+        'txHash', 'confirmations', 'requiredConfirmations', 'status',
+        'expiresAt', 'reason', 'createdAt', 'updatedAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == depId &&
+        data.userId == userId &&
+        data.network in ['TRC20', 'ERC20', 'BEP20'] &&
+        isValidStr(data.address, 10, 128) &&
+        data.amount is number && data.amount > 0 && data.amount <= 10000000 &&
+        data.fee is number && data.fee >= 0 && data.fee <= 10000000 &&
+        data.credited is number && data.credited > 0 && data.credited <= 10000000 &&
+        isValidOptionalStr(data.txHash, 10, 128) &&
+        data.confirmations is number && data.confirmations >= 0 && data.confirmations <= 1000 &&
+        data.requiredConfirmations is number && data.requiredConfirmations >= 0 && data.requiredConfirmations <= 1000 &&
+        data.status in ['pending', 'confirmed', 'rejected', 'expired'] &&
+        isValidDateString(data.expiresAt) &&
+        isValidOptionalStr(data.reason, 0, 500) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidWithdrawal(data, userId, wdId) {
+      let fields = [
+        'id', 'userId', 'network', 'address', 'amount', 'networkFee',
+        'commission', 'receivable', 'status', 'txHash', 'riskFlags',
+        'reason', 'reviewedBy', 'createdAt', 'updatedAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == wdId &&
+        data.userId == userId &&
+        data.network in ['TRC20', 'ERC20', 'BEP20'] &&
+        isValidStr(data.address, 10, 128) &&
+        isPosNumber(data.amount) &&
+        isNonNegNumber(data.networkFee) &&
+        isNonNegNumber(data.commission) &&
+        isPosNumber(data.receivable) &&
+        data.status in ['pending', 'under_review', 'approved', 'processing', 'completed', 'rejected', 'failed'] &&
+        isValidOptionalStr(data.txHash, 1, 128) &&
+        isValidRiskFlags(data.riskFlags) &&
+        isValidOptionalStr(data.reason, 0, 500) &&
+        isValidOptionalStr(data.reviewedBy, 1, 128) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidInrDeposit(data, userId, inrDepId) {
+      let fields = [
+        'id', 'userId', 'method', 'amountInr', 'rate', 'usdtAmount',
+        'bonusInr', 'giftInr', 'reference', 'payerName', 'status',
+        'reason', 'reviewedBy', 'expiresAt', 'createdAt', 'updatedAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == inrDepId &&
+        data.userId == userId &&
+        data.method in ['upi', 'bank'] &&
+        data.amountInr is number && data.amountInr > 0 && data.amountInr <= 100000000 &&
+        isPosNumber(data.rate) &&
+        isPosNumber(data.usdtAmount) &&
+        isNonNegNumber(data.bonusInr) &&
+        isNonNegNumber(data.giftInr) &&
+        isValidOptionalStr(data.reference, 6, 64) &&
+        isValidOptionalStr(data.payerName, 1, 100) &&
+        data.status in ['pending', 'confirmed', 'rejected', 'expired'] &&
+        isValidOptionalStr(data.reason, 0, 500) &&
+        isValidOptionalStr(data.reviewedBy, 1, 128) &&
+        isValidDateString(data.expiresAt) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidInrWithdrawal(data, userId, inrWdId) {
+      let fields = [
+        'id', 'userId', 'method', 'amountInr', 'feeInr', 'receivableInr',
+        'rate', 'usdtAmount', 'payout', 'status', 'reference', 'riskFlags',
+        'reason', 'reviewedBy', 'createdAt', 'updatedAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == inrWdId &&
+        data.userId == userId &&
+        data.method in ['upi', 'bank'] &&
+        isPosNumber(data.amountInr) &&
+        isNonNegNumber(data.feeInr) &&
+        isPosNumber(data.receivableInr) &&
+        isPosNumber(data.rate) &&
+        isPosNumber(data.usdtAmount) &&
+        isValidInrPayout(data.payout, data.method) &&
+        data.status in ['pending', 'under_review', 'approved', 'processing', 'completed', 'rejected', 'failed'] &&
+        isValidOptionalStr(data.reference, 1, 128) &&
+        isValidRiskFlags(data.riskFlags) &&
+        isValidOptionalStr(data.reason, 0, 500) &&
+        isValidOptionalStr(data.reviewedBy, 1, 128) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidHolding(data, userId, holdingId) {
+      let fields = ['id', 'userId', 'asset', 'qty', 'avgCost', 'isDemo'];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == holdingId &&
+        data.userId == userId &&
+        isValidStr(data.asset, 2, 16) &&
+        isNonNegNumber(data.qty) &&
+        isNonNegNumber(data.avgCost) &&
+        data.isDemo is bool;
+    }
+
+    function isValidOrder(data, userId, orderId) {
+      let fields = [
+        'id', 'userId', 'pair', 'side', 'type', 'price', 'qty',
+        'filledQty', 'quoteAmount', 'fee', 'status', 'isDemo',
+        'createdAt', 'updatedAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == orderId &&
+        data.userId == userId &&
+        isValidStr(data.pair, 5, 16) &&
+        data.side in ['buy', 'sell'] &&
+        data.type in ['market', 'limit'] &&
+        isPosNumber(data.price) &&
+        isPosNumber(data.qty) &&
+        isNonNegNumber(data.filledQty) &&
+        data.filledQty <= data.qty &&
+        isNonNegNumber(data.quoteAmount) &&
+        isNonNegNumber(data.fee) &&
+        data.status in ['open', 'filled', 'cancelled'] &&
+        data.isDemo is bool &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidTrade(data, userId, tradeId) {
+      let fields = [
+        'id', 'orderId', 'userId', 'pair', 'side', 'price',
+        'qty', 'fee', 'realizedPnl', 'isDemo', 'createdAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == tradeId &&
+        isValidStr(data.orderId, 1, 64) &&
+        data.userId == userId &&
+        isValidStr(data.pair, 5, 16) &&
+        data.side in ['buy', 'sell'] &&
+        isPosNumber(data.price) &&
+        isPosNumber(data.qty) &&
+        isNonNegNumber(data.fee) &&
+        isBoundedNumber(data.realizedPnl) &&
+        data.isDemo is bool &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidBot(data, userId, botId) {
+      let fields = [
+        'id', 'userId', 'name', 'strategy', 'risk', 'pair', 'capital',
+        'pnl', 'tradesCount', 'config', 'status', 'isDemo',
+        'startedAt', 'lastTickAt', 'lastPrice', 'createdAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == botId &&
+        data.userId == userId &&
+        isValidStr(data.name, 2, 40) &&
+        data.strategy in ['grid', 'dca', 'ai', 'trend'] &&
+        data.risk in ['conservative', 'balanced', 'advanced'] &&
+        isValidStr(data.pair, 5, 16) &&
+        data.capital is number && data.capital >= 50 && data.capital <= 1000000000 &&
+        isBoundedNumber(data.pnl) &&
+        isNonNegNumber(data.tradesCount) &&
+        isValidBotConfig(data.config) &&
+        data.status in ['running', 'paused', 'stopped'] &&
+        data.isDemo is bool &&
+        isValidDateString(data.startedAt) &&
+        isValidDateString(data.lastTickAt) &&
+        isNonNegNumber(data.lastPrice) &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidReward(data, userId, rewardId) {
+      let fields = [
+        'id', 'userId', 'programKey', 'title', 'amount', 'points',
+        'status', 'conditions', 'expiresAt', 'createdAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == rewardId &&
+        data.userId == userId &&
+        isValidStr(data.programKey, 1, 64) &&
+        isValidStr(data.title, 1, 160) &&
+        isNonNegNumber(data.amount) &&
+        isNonNegNumber(data.points) &&
+        data.status in ['locked', 'granted', 'unlocked', 'expired'] &&
+        isValidStr(data.conditions, 1, 1000) &&
+        (data.expiresAt == null || isValidDateString(data.expiresAt)) &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidNotification(data, userId, notifId) {
+      let fields = [
+        'id', 'userId', 'kind', 'title', 'body', 'read', 'emailQueued', 'createdAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == notifId &&
+        data.userId == userId &&
+        isValidStr(data.kind, 1, 32) &&
+        isValidStr(data.title, 1, 200) &&
+        isValidStr(data.body, 1, 1000) &&
+        data.read is bool &&
+        data.emailQueued is bool &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidSession(data, sessionId) {
+      let fields = ['id', 'ip', 'userAgent', 'createdAt', 'expiresAt'];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == sessionId &&
+        isValidOptionalStr(data.ip, 1, 64) &&
+        isValidOptionalStr(data.userAgent, 1, 256) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.expiresAt);
+    }
+
+    function isValidAuthToken(data, userId, tokenId) {
+      let fields = ['id', 'userId', 'kind', 'code', 'expiresAt', 'usedAt', 'createdAt'];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == tokenId &&
+        data.userId == userId &&
+        isValidStr(data.kind, 1, 32) &&
+        isValidStr(data.code, 6, 6) &&
+        isValidDateString(data.expiresAt) &&
+        (data.usedAt == null || isValidDateString(data.usedAt)) &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidAuditLog(data, auditId) {
+      let fields = ['id', 'actorId', 'action', 'targetType', 'targetId', 'details', 'ip', 'createdAt'];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == auditId &&
+        isValidOptionalStr(data.actorId, 1, 128) &&
+        isValidStr(data.action, 1, 64) &&
+        isValidOptionalStr(data.targetType, 1, 64) &&
+        isValidOptionalStr(data.targetId, 0, 128) &&
+        isValidAuditDetails(data.details) &&
+        isValidStr(data.ip, 1, 64) &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidSetting(data, key) {
+      let fields = ['key', 'value', 'updatedBy', 'updatedAt'];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.key == key &&
+        isValidStr(data.key, 1, 64) &&
+        (isBoundedNumber(data.value) ||
+         data.value is bool ||
+         isValidStr(data.value, 0, 500) ||
+         (data.value is map && data.value.keys().size() <= 20)) &&
+        isValidStr(data.updatedBy, 1, 128) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidTradingPair(data, symbol) {
+      let fields = ['symbol', 'base', 'quote', 'enabled', 'makerFee', 'takerFee', 'minNotional', 'sort'];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.symbol == symbol &&
+        data.symbol is string && data.symbol.matches("^[A-Z0-9]{5,16}$") &&
+        data.base is string && data.base.matches("^[A-Z0-9]{2,10}$") &&
+        data.quote is string && data.quote.matches("^[A-Z]{2,8}$") &&
+        data.enabled is bool &&
+        data.makerFee is number && data.makerFee >= 0 && data.makerFee <= 10 &&
+        data.takerFee is number && data.takerFee >= 0 && data.takerFee <= 10 &&
+        data.minNotional is number && data.minNotional > 0 && data.minNotional <= 1000000 &&
+        data.sort is number && data.sort >= 0 && data.sort <= 10000;
+    }
+
+    function isValidCampaign(data, campaignId) {
+      let fields = ['id', 'title', 'body', 'kind', 'active', 'startsAt', 'endsAt', 'createdAt'];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        ((data.id is int && data.id > 0 && string(data.id) == campaignId) ||
+         (isValidStr(data.id, 1, 64) && data.id == campaignId)) &&
+        isValidStr(data.title, 2, 200) &&
+        isValidStr(data.body, 2, 2000) &&
+        isValidStr(data.kind, 1, 40) &&
+        data.active is bool &&
+        isValidDateString(data.startsAt) &&
+        (data.endsAt == null || isValidDateString(data.endsAt)) &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidNftCollection(data, colId) {
+      let fields = ['id', 'name', 'slug', 'description', 'chain', 'contractAddress', 'floor', 'volume', 'isDemo'];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id is int && data.id > 0 && string(data.id) == colId &&
+        isValidStr(data.name, 1, 100) &&
+        isValidStr(data.slug, 1, 100) &&
+        isValidStr(data.description, 0, 1000) &&
+        isValidStr(data.chain, 1, 40) &&
+        isValidStr(data.contractAddress, 10, 128) &&
+        isNonNegNumber(data.floor) &&
+        isNonNegNumber(data.volume) &&
+        data.isDemo is bool;
+    }
+
+    function isValidNft(data, nftId) {
+      let fields = [
+        'id', 'collectionId', 'tokenId', 'name', 'seed', 'rarity', 'attributes',
+        'ownerId', 'ownerUid', 'ownerName', 'price', 'listed', 'mintTxHash', 'createdAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id is int && data.id > 0 && string(data.id) == nftId &&
+        data.collectionId is int && data.collectionId > 0 &&
+        isValidStr(data.tokenId, 1, 32) &&
+        isValidStr(data.name, 1, 120) &&
+        isValidStr(data.seed, 1, 64) &&
+        data.rarity in ['Common', 'Rare', 'Epic', 'Legendary'] &&
+        isValidNftAttributes(data.attributes) &&
+        (data.ownerId == null || data.ownerId is int || isValidStr(data.ownerId, 1, 128)) &&
+        isValidOptionalStr(data.ownerUid, 1, 128) &&
+        isValidOptionalStr(data.ownerName, 1, 120) &&
+        data.price is number && data.price > 0 && data.price <= 10000000 &&
+        data.listed is bool &&
+        isValidStr(data.mintTxHash, 10, 128) &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidNftTx(data, txId) {
+      let fields = ['id', 'nftId', 'sellerId', 'buyerId', 'price', 'fee', 'txHash', 'status', 'createdAt'];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == txId &&
+        isValidStr(data.id, 1, 64) &&
+        data.nftId is int && data.nftId > 0 &&
+        isValidOptionalStr(data.sellerId, 1, 128) &&
+        isValidStr(data.buyerId, 1, 128) &&
+        (data.sellerId == null || data.sellerId != data.buyerId) &&
+        data.price is number && data.price > 0 && data.price <= 10000000 &&
+        data.fee is number && data.fee >= 0 && data.fee <= 10000000 &&
+        isValidStr(data.txHash, 10, 128) &&
+        data.status in ['confirmed', 'pending', 'failed'] &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidReferral(data, code) {
+      let fields = ['code', 'uid', 'name', 'createdAt'];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.code == code &&
+        isValidStr(data.code, 4, 32) &&
+        isValidStr(data.uid, 1, 128) &&
+        isValidStr(data.name, 1, 120) &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidReferralSignup(data, uid) {
+      let fields = ['uid', 'name', 'referredBy', 'kyc', 'isDemo', 'lastLoginAt', 'createdAt'];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.uid == uid &&
+        isValidStr(data.uid, 1, 128) &&
+        isValidStr(data.name, 1, 120) &&
+        isValidStr(data.referredBy, 1, 128) &&
+        data.referredBy != uid &&
+        data.kyc in ['none', 'pending', 'approved', 'rejected'] &&
+        data.isDemo is bool &&
+        isValidDateString(data.lastLoginAt) &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidReferralEvent(data, eventId) {
+      let fields = [
+        'id', 'earnerUid', 'sourceUid', 'sourceName', 'level', 'sourceType',
+        'sourceAmount', 'rate', 'l2Rate', 'amount', 'currency', 'createdAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == eventId &&
+        isValidStr(data.id, 1, 128) &&
+        isValidStr(data.earnerUid, 1, 128) &&
+        isValidStr(data.sourceUid, 1, 128) &&
+        data.sourceUid != data.earnerUid &&
+        isValidStr(data.sourceName, 1, 120) &&
+        data.level in [1, 2] &&
+        data.sourceType in ['deposit', 'trade_fee'] &&
+        isPosNumber(data.sourceAmount) &&
+        data.rate is number && data.rate >= 0 && data.rate <= 100 &&
+        data.l2Rate is number && data.l2Rate >= 0 && data.l2Rate <= 100 &&
+        isPosNumber(data.amount) &&
+        data.currency in ['USDT', 'INR'] &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidUsedReference(data) {
+      let fields = ['uid', 'kind', 'createdAt'];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        isValidStr(data.uid, 1, 128) &&
+        data.kind in ['crypto_deposit', 'inr_deposit'] &&
+        isValidDateString(data.createdAt);
+    }
+
+    // ===============================================================
+    // User Profile & Explicit Per-User Subcollections
+    // ===============================================================
+
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isOwner(userId) &&
+        isValidUser(request.resource.data, userId) &&
+        isValidNewUser(request.resource.data, userId);
+      allow update: if (isOwner(userId) || isAdmin()) &&
+        isValidUser(request.resource.data, userId) && (
+          (isAdmin() && areImmutableFieldsUnchanged(['id', 'uid', 'createdAt'])) ||
+          (isOwner(userId) && isValidUserOwnerUpdate())
+        );
+      allow delete: if false;
+
+      match /transactions/{txId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidTransaction(request.resource.data, userId, txId);
+        allow update: if isAdmin() &&
+          userExists(userId) &&
+          isValidTransaction(request.resource.data, userId, txId) &&
+          areImmutableFieldsUnchanged([
+            'id', 'txId', 'userId', 'type', 'amount', 'currency', 'fee',
+            'commission', 'referenceType', 'referenceId', 'idempotencyKey',
+            'balanceAfter', 'isDemo', 'createdAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /deposits/{depId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidDeposit(request.resource.data, userId, depId) &&
+          (isAdmin() || request.resource.data.status == 'pending');
+        allow update: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidDeposit(request.resource.data, userId, depId) &&
+          areImmutableFieldsUnchanged([
+            'id', 'userId', 'network', 'address', 'amount', 'fee',
+            'credited', 'requiredConfirmations', 'expiresAt', 'createdAt'
+          ]) &&
+          (isAdmin() || (
+            areImmutableFieldsUnchanged(['confirmations', 'reason']) &&
+            (request.resource.data.status == resource.data.status ||
+              (resource.data.status == 'pending' && request.resource.data.status == 'expired'))
+          ));
+        allow delete: if (isOwner(userId) || isAdmin()) && userExists(userId);
+      }
+
+      match /withdrawals/{wdId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidWithdrawal(request.resource.data, userId, wdId) &&
+          (isAdmin() || (
+            request.resource.data.status in ['pending', 'under_review'] &&
+            request.resource.data.reviewedBy == null &&
+            request.resource.data.txHash == null
+          ));
+        allow update: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidWithdrawal(request.resource.data, userId, wdId) &&
+          areImmutableFieldsUnchanged([
+            'id', 'userId', 'network', 'address', 'amount', 'networkFee',
+            'commission', 'receivable', 'createdAt'
+          ]) &&
+          (isAdmin() || areImmutableFieldsUnchanged(['status', 'txHash', 'reason', 'reviewedBy']));
+        allow delete: if (isOwner(userId) || isAdmin()) && userExists(userId);
+      }
+
+      match /inrDeposits/{inrDepId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidInrDeposit(request.resource.data, userId, inrDepId) &&
+          (isAdmin() || (
+            request.resource.data.status == 'pending' &&
+            request.resource.data.bonusInr == 0 &&
+            request.resource.data.giftInr == 0 &&
+            request.resource.data.reviewedBy == null
+          ));
+        allow update: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidInrDeposit(request.resource.data, userId, inrDepId) &&
+          areImmutableFieldsUnchanged([
+            'id', 'userId', 'method', 'amountInr', 'rate', 'usdtAmount',
+            'expiresAt', 'createdAt'
+          ]) &&
+          (isAdmin() || (
+            areImmutableFieldsUnchanged(['bonusInr', 'giftInr', 'reviewedBy']) &&
+            (request.resource.data.status == resource.data.status ||
+              (resource.data.status == 'pending' && request.resource.data.status == 'expired'))
+          ));
+        allow delete: if (isOwner(userId) || isAdmin()) && userExists(userId);
+      }
+
+      match /inrWithdrawals/{inrWdId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidInrWithdrawal(request.resource.data, userId, inrWdId) &&
+          (isAdmin() || (
+            request.resource.data.status in ['pending', 'under_review'] &&
+            request.resource.data.reviewedBy == null &&
+            request.resource.data.reference == null
+          ));
+        allow update: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidInrWithdrawal(request.resource.data, userId, inrWdId) &&
+          areImmutableFieldsUnchanged([
+            'id', 'userId', 'method', 'amountInr', 'feeInr', 'receivableInr',
+            'rate', 'usdtAmount', 'payout', 'createdAt'
+          ]) &&
+          (isAdmin() || areImmutableFieldsUnchanged(['status', 'reference', 'reason', 'reviewedBy']));
+        allow delete: if (isOwner(userId) || isAdmin()) && userExists(userId);
+      }
+
+      match /holdings/{holdingId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidHolding(request.resource.data, userId, holdingId);
+        allow update: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidHolding(request.resource.data, userId, holdingId) &&
+          areImmutableFieldsUnchanged(['id', 'userId', 'asset', 'isDemo']);
+        allow delete: if (isOwner(userId) || isAdmin()) && userExists(userId);
+      }
+
+      match /orders/{orderId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidOrder(request.resource.data, userId, orderId) &&
+          request.resource.data.status == 'open';
+        allow update: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidOrder(request.resource.data, userId, orderId) &&
+          areImmutableFieldsUnchanged([
+            'id', 'userId', 'pair', 'side', 'type', 'qty', 'isDemo', 'createdAt'
+          ]) &&
+          (request.resource.data.status == resource.data.status ||
+            (resource.data.status == 'open' &&
+             request.resource.data.status in ['filled', 'cancelled']));
+        allow delete: if (isOwner(userId) || isAdmin()) && userExists(userId);
+      }
+
+      match /trades/{tradeId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidTrade(request.resource.data, userId, tradeId);
+        allow update: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidTrade(request.resource.data, userId, tradeId) &&
+          areImmutableFieldsUnchanged([
+            'id', 'orderId', 'userId', 'pair', 'side', 'price',
+            'qty', 'fee', 'realizedPnl', 'isDemo', 'createdAt'
+          ]);
+        allow delete: if (isOwner(userId) || isAdmin()) && userExists(userId);
+      }
+
+      match /bots/{botId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidBot(request.resource.data, userId, botId) &&
+          request.resource.data.status == 'running';
+        allow update: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidBot(request.resource.data, userId, botId) &&
+          areImmutableFieldsUnchanged([
+            'id', 'userId', 'name', 'strategy', 'risk', 'pair',
+            'capital', 'config', 'isDemo', 'startedAt', 'createdAt'
+          ]) &&
+          (resource.data.status != 'stopped' || request.resource.data.status == 'stopped');
+        allow delete: if (isOwner(userId) || isAdmin()) && userExists(userId);
+      }
+
+      match /rewards/{rewardId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidReward(request.resource.data, userId, rewardId);
+        allow update: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidReward(request.resource.data, userId, rewardId) &&
+          areImmutableFieldsUnchanged(['id', 'userId', 'programKey', 'createdAt']);
+        allow delete: if (isOwner(userId) || isAdmin()) && userExists(userId);
+      }
+
+      match /notifications/{notifId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidNotification(request.resource.data, userId, notifId);
+        allow update: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidNotification(request.resource.data, userId, notifId) &&
+          areImmutableFieldsUnchanged([
+            'id', 'userId', 'kind', 'title', 'body', 'emailQueued', 'createdAt'
+          ]);
+        allow delete: if (isOwner(userId) || isAdmin()) && userExists(userId);
+      }
+
+      match /sessions/{sessionId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidSession(request.resource.data, sessionId);
+        allow update: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidSession(request.resource.data, sessionId) &&
+          areImmutableFieldsUnchanged(['id']);
+        allow delete: if (isOwner(userId) || isAdmin()) && userExists(userId);
+      }
+
+      match /authTokens/{tokenId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidAuthToken(request.resource.data, userId, tokenId) &&
+          request.resource.data.usedAt == null;
+        allow update: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidAuthToken(request.resource.data, userId, tokenId) &&
+          areImmutableFieldsUnchanged(['id', 'userId', 'kind', 'code', 'expiresAt', 'createdAt']) &&
+          resource.data.usedAt == null &&
+          request.resource.data.usedAt != null;
+        allow delete: if (isOwner(userId) || isAdmin()) && userExists(userId);
+      }
+
+      match /auditLogs/{auditId} {
+        allow read: if (isOwner(userId) || isAdmin()) && userExists(userId);
+        allow create: if (isOwner(userId) || isAdmin()) &&
+          userExists(userId) &&
+          isValidAuditLog(request.resource.data, auditId);
+        allow update, delete: if false;
+      }
+    }
+
+    // ===============================================================
+    // Shared / Catalog Collections
+    // ===============================================================
+
+    match /settings/{key} {
+      allow read: if true;
+      allow create, update: if isAdmin() && isValidSetting(request.resource.data, key);
+      allow delete: if isAdmin();
+    }
+
+    match /tradingPairs/{symbol} {
+      allow read: if true;
+      allow create, update: if isAdmin() && isValidTradingPair(request.resource.data, symbol);
+      allow delete: if isAdmin();
+    }
+
+    match /campaigns/{campaignId} {
+      allow read: if true;
+      allow create, update: if isAdmin() && isValidCampaign(request.resource.data, campaignId);
+      allow delete: if isAdmin();
+    }
+
+    match /nftCollections/{colId} {
+      allow read: if true;
+      allow create, update: if isAdmin() && isValidNftCollection(request.resource.data, colId);
+      allow delete: if isAdmin();
+    }
+
+    match /nfts/{nftId} {
+      allow read: if true;
+      allow create: if isSignedIn() && isValidNft(request.resource.data, nftId) && (
+        isAdmin() ||
+        (request.resource.data.ownerUid == request.auth.uid &&
+         request.resource.data.ownerId == request.auth.uid &&
+         request.resource.data.listed == false)
+      );
+      allow update: if isSignedIn() && isValidNft(request.resource.data, nftId) && (
+        isAdmin() ||
+        (areImmutableFieldsUnchanged([
+           'id', 'collectionId', 'tokenId', 'name', 'seed', 'rarity',
+           'attributes', 'mintTxHash', 'createdAt'
+         ]) &&
+         ((resource.data.listed == true &&
+           resource.data.ownerUid != request.auth.uid &&
+           request.resource.data.ownerUid == request.auth.uid &&
+           request.resource.data.ownerId == request.auth.uid &&
+           request.resource.data.listed == false &&
+           request.resource.data.price == resource.data.price) ||
+          (resource.data.ownerUid == request.auth.uid &&
+           request.resource.data.ownerUid == request.auth.uid &&
+           request.resource.data.ownerId == resource.data.ownerId &&
+           request.resource.data.ownerName == resource.data.ownerName)))
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /nftTransactions/{txId} {
+      allow read: if true;
+      allow create: if isSignedIn() && isValidNftTx(request.resource.data, txId) && (
+        isAdmin() ||
+        request.resource.data.buyerId == request.auth.uid
+      );
+      allow update: if isAdmin() &&
+        isValidNftTx(request.resource.data, txId) &&
+        areImmutableFieldsUnchanged(['id', 'nftId', 'sellerId', 'buyerId', 'price', 'fee', 'txHash', 'createdAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /referrals/{code} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() &&
+        request.resource.data.uid == request.auth.uid &&
+        isValidReferral(request.resource.data, code);
+      allow update: if isAdmin() &&
+        isValidReferral(request.resource.data, code) &&
+        areImmutableFieldsUnchanged(['code', 'uid', 'createdAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /referralSignups/{uid} {
+      allow read: if isAdmin() || (
+        isSignedIn() &&
+        (uid == request.auth.uid || resource.data.referredBy == request.auth.uid)
+      );
+      allow create: if isSignedIn() &&
+        uid == request.auth.uid &&
+        request.resource.data.uid == request.auth.uid &&
+        isValidReferralSignup(request.resource.data, uid) &&
+        request.resource.data.kyc == 'none' &&
+        request.resource.data.isDemo == false;
+      allow update: if isSignedIn() && isValidReferralSignup(request.resource.data, uid) && (
+        (isAdmin() && areImmutableFieldsUnchanged(['uid', 'referredBy', 'isDemo', 'createdAt'])) ||
+        (uid == request.auth.uid &&
+         areImmutableFieldsUnchanged(['uid', 'referredBy', 'isDemo', 'createdAt']) &&
+         (request.resource.data.kyc == resource.data.kyc ||
+           (resource.data.kyc in ['none', 'rejected'] &&
+            request.resource.data.kyc == 'pending')))
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /referralEvents/{eventId} {
+      allow read: if isAdmin() || (
+        isSignedIn() &&
+        (resource.data.earnerUid == request.auth.uid || resource.data.sourceUid == request.auth.uid)
+      );
+      allow create: if isSignedIn() && isValidReferralEvent(request.resource.data, eventId) && (
+        isAdmin() ||
+        request.resource.data.sourceUid == request.auth.uid
+      );
+      allow update: if isAdmin() &&
+        isValidReferralEvent(request.resource.data, eventId) &&
+        areImmutableFieldsUnchanged(['id', 'earnerUid', 'sourceUid', 'createdAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /usedReferences/{refKey} {
+      allow get: if isSignedIn();
+      allow list: if isAdmin();
+      allow create: if isSignedIn() &&
+        request.resource.data.uid == request.auth.uid &&
+        isValidUsedReference(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // ===============================================================
+    // Default Deny Catch-All
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
